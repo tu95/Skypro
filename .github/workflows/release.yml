@@ -35,26 +35,10 @@ jobs:
           curl -fL --retry 3 "https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/raw/main/dist/Karabiner-DriverKit-VirtualHIDDevice-9.0.0.pkg" -o "$PKG"
           pkgutil --check-signature "$PKG"
 
-      - name: Build Skypro.app (with built-in test panel)
+      - name: Build Skypro.app and run unit tests
         env:
           CODESIGN_ID: "-"
-        run: ./build.sh
-
-      - name: Run protocol, UUID socket & tester unit tests
-        run: |
-          /usr/bin/clang -arch arm64 -O2 -Wall -Wextra -Isrc/common -framework CoreGraphics \
-            -o test_hid_protocols tests/test_hid_protocols.c
-          ./test_hid_protocols ./SkyproHIDBridge
-          swiftc -O -swift-version 5 -warnings-as-errors \
-            -target arm64-apple-macos13.0 \
-            -module-cache-path .build/modcache \
-            -framework Cocoa -framework CoreGraphics \
-            tester/src/ProcessResolver.swift \
-            tester/src/EventModels.swift \
-            tester/src/EventLogWriter.swift \
-            tester/tests/test_classifier.swift \
-            -o test_classifier
-          ./test_classifier
+        run: make test
 
       - name: Package
         id: package
