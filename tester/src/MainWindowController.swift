@@ -673,11 +673,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         default:
             let raw = (event.characters?.isEmpty == false) ? event.characters : event.charactersIgnoringModifiers
             if let s = raw, !s.isEmpty {
-                let clean = s
-                    .replacingOccurrences(of: "\r", with: "\\r")
-                    .replacingOccurrences(of: "\n", with: "\\n")
-                    .replacingOccurrences(of: "\t", with: "\\t")
-                ch = "\"\(clean)\""
+                // Never persist typed characters; keep only length/flags for debugging.
+                let hasNonASCII = s.unicodeScalars.contains { $0.value > 0x7F }
+                var meta = "len=\(s.count)"
+                if hasNonASCII { meta += " nonASCII=1" }
+                if s.count > 1 { meta += " multi=1" }
+                ch = "[REDACTED \(meta)]"
             } else {
                 ch = "code(\(event.keyCode))"
             }
@@ -804,7 +805,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
         sentCount += 1
         let ctx = recentTriggerContext(allowKeyboard: true)
         let timeStr = timeFormatter.string(from: Date())
-        appendLogLine("\(timeStr) [💬模拟发送] #\(sentCount) 内容=\"\(msg)\" | 触发方式=\(ctx.summary)", color: ctx.verdict.logColor)
+        appendLogLine("\(timeStr) [💬模拟发送] #\(sentCount) 内容=[REDACTED len=\(msg.count)] | 触发方式=\(ctx.summary)", color: ctx.verdict.logColor)
         sentHistoryLabel.stringValue = "最近发送(#\(sentCount))：\(msg.isEmpty ? "(空)" : msg)"
         statusLabel.stringValue = "模拟发送 #\(sentCount)：\"\(msg)\""
         mockInputField.stringValue = ""
@@ -854,7 +855,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSTextFieldDelegate {
 
         let timeStr = timeFormatter.string(from: Date())
         let sign = delta >= 0 ? "+\(delta)" : "\(delta)"
-        appendLogLine("\(timeStr) [⌨️输入变更] 文本=\"\(cur)\" (Δ=\(sign)字) | 方式=\(method)", color: color)
+        appendLogLine("\(timeStr) [⌨️输入变更] 文本=[REDACTED len=\(cur.count)] (Δ=\(sign)字) | 方式=\(method)", color: color)
     }
 
     func control(_ control: NSControl, textView: NSTextView, doCommandBy commandSelector: Selector) -> Bool {

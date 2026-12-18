@@ -2,6 +2,42 @@
 set -euo pipefail
 cd "$(dirname "$0")"
 
+# Pinned integrity + signing identity for the Karabiner-DriverKit-VirtualHIDDevice v9.0.0 package
+# bundled offline. The GitHub raw URL is mutable; this SHA-256 and the Developer ID Installer team
+# check in verify_karabiner_pkg() are the security boundary. When upgrading PKG_NAME, update BOTH
+# constants together after verifying the new notarized package with shasum + pkgutil --check-signature.
+KARABINER_PKG_SHA256="854caad5ccd5bbcd06614bb7421b2202f328816cc3a14cb0a7fbb80c680fcc24"
+KARABINER_TEAM_ID="G43BCU2T37"
+
+verify_karabiner_pkg() {
+  local pkg="$1"
+  if [[ ! -f "$pkg" ]]; then
+    echo "ERROR: Karabiner driver package not found." >&2
+    return 1
+  fi
+  local actual=""
+  if ! actual="$(shasum -a 256 "$pkg" | awk '{print $1}')"; then
+    echo "ERROR: failed to compute SHA-256 of Karabiner driver package." >&2
+    return 1
+  fi
+  if [[ "$actual" != "$KARABINER_PKG_SHA256" ]]; then
+    echo "ERROR: Karabiner driver package SHA-256 mismatch (expected ${KARABINER_PKG_SHA256}, got ${actual})." >&2
+    return 1
+  fi
+  local sig=""
+  if ! sig="$(pkgutil --check-signature "$pkg" 2>&1)"; then
+    echo "ERROR: pkgutil --check-signature failed for Karabiner driver package." >&2
+    printf '%s\n' "$sig" | grep -E 'Status:|Notarization:|Developer ID|TeamIdentifier' >&2 || true
+    return 1
+  fi
+  if [[ "$sig" != *"Developer ID Installer"* || "$sig" != *"$KARABINER_TEAM_ID"* ]]; then
+    echo "ERROR: Karabiner driver package is not signed by the expected Developer ID Installer (team ${KARABINER_TEAM_ID})." >&2
+    printf '%s\n' "$sig" | grep -E 'Status:|Notarization:|Developer ID|TeamIdentifier' >&2 || true
+    return 1
+  fi
+  return 0
+}
+
 APP="Skypro.app"
 HELPER_TESTER="$APP/Contents/Helpers/SkyproTester.app"
 OBJ_DIR=".build/obj"
@@ -98,18 +134,39 @@ chmod +x "$APP/Contents/Resources/install_vhid.sh" "$APP/Contents/Resources/unin
 
 PKG_NAME="Karabiner-DriverKit-VirtualHIDDevice-9.0.0.pkg"
 PKG_SRC=""
+PKG_DOWNLOAD_TMP=""
+cleanup_pkg_tmp() {
+  if [[ -n "${PKG_DOWNLOAD_TMP:-}" && -f "${PKG_DOWNLOAD_TMP:-}" ]]; then
+    rm -f "$PKG_DOWNLOAD_TMP"
+  fi
+}
+trap cleanup_pkg_tmp EXIT
 if [[ -f "resources/$PKG_NAME" ]]; then
   PKG_SRC="resources/$PKG_NAME"
 elif [[ -f "$PKG_NAME" ]]; then
   PKG_SRC="$PKG_NAME"
 elif [[ "${SKIP_BUNDLE_PKG:-0}" != "1" ]]; then
-  echo "Downloading notarized $PKG_NAME for offline bundling..."
-  curl -fL --retry 3 "https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/raw/main/dist/$PKG_NAME" -o "resources/$PKG_NAME"
-  PKG_SRC="resources/$PKG_NAME"
+  echo "Downloading notarized Karabiner driver package for offline bundling..."
+  PKG_DOWNLOAD_TMP="$(mktemp "${TMPDIR:-/tmp}/skypro_karabiner_pkg.XXXXXX")"
+  curl -fsSL --retry 3 "https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/raw/main/dist/$PKG_NAME" -o "$PKG_DOWNLOAD_TMP"
+  PKG_SRC="$PKG_DOWNLOAD_TMP"
 fi
 if [[ -n "$PKG_SRC" && -f "$PKG_SRC" ]]; then
+  if ! verify_karabiner_pkg "$PKG_SRC"; then
+    if [[ -n "$PKG_DOWNLOAD_TMP" ]]; then
+      rm -f "$PKG_DOWNLOAD_TMP"
+      PKG_DOWNLOAD_TMP=""
+    fi
+    echo "ERROR: refusing to bundle unverified Karabiner driver package." >&2
+    exit 1
+  fi
+  if [[ -n "$PKG_DOWNLOAD_TMP" ]]; then
+    mv "$PKG_DOWNLOAD_TMP" "resources/$PKG_NAME"
+    PKG_DOWNLOAD_TMP=""
+    PKG_SRC="resources/$PKG_NAME"
+  fi
   cp "$PKG_SRC" "$APP/Contents/Resources/$PKG_NAME"
-  echo "Bundled offline driver: $APP/Contents/Resources/$PKG_NAME"
+  echo "Bundled verified offline Karabiner driver package into app resources."
 fi
 
 echo "[6/6] Signing..."

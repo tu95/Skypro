@@ -64,7 +64,13 @@ CGImageRef sdSLSCaptureWindow(CGWindowID wid, CGRect bounds) {
     uint64_t w = wid;
     CGImageRef img = NULL;
     if (gSLSCapture && gSLSCid) {
-        gSLSCapture(gSLSCid, &w, true, 0x4, &img, bounds);
+        // macOS 15+ (verified on 15.8): option 0x4 alone makes SLSCaptureWindowsContentsToRectWithOptions
+        // return an empty/transparent image (only faint window edges) for every window, including
+        // sharingType = none targets. Adding bit 0 (0x5) returns the real window pixels and captures
+        // anti-screenshot windows. macOS 13/14 keep the original 0x4 option value.
+        uint32_t opts = 0x4;
+        if (@available(macOS 15.0, *)) opts = 0x5;
+        gSLSCapture(gSLSCid, &w, true, opts, &img, bounds);
     }
     return img;
 }

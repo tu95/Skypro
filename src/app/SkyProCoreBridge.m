@@ -11,9 +11,15 @@
 
 #import <ApplicationServices/ApplicationServices.h>
 #import <Cocoa/Cocoa.h>
+#include <pthread.h>
 #include <signal.h>
 #include <string.h>
 #include <unistd.h>
+
+// Serializes fresh probe + observation pairs. The uninstall/install flows share a serial
+// action queue, but keeping probe+observe atomic here guarantees that if another caller ever
+// probes concurrently an older ready reading cannot be applied after a newer offline reading.
+static pthread_mutex_t gForceLockProbeLock = PTHREAD_MUTEX_INITIALIZER;
 
 void sdCoreBootstrap(void) {
     signal(SIGPIPE, SIG_IGN);
@@ -33,7 +39,9 @@ void sdCoreBootstrap(void) {
     sdVHIDProbeStatus();
     sdVHIDRefreshRegistryIDs();
     int vhidReady = sdVHIDIsReady();
-    BOOL allReady = (sr && ax && vhidReady);
+    // Bootstrap read is not a post-offline reinstall probe; mark it non-fresh.
+    int forceLocked = sdForceLockObserveVHIDReadyEx(vhidReady, 0);
+    BOOL allReady = (!forceLocked && sr && ax && vhidReady);
     sdSyncPrerequisitesState(allReady);
 
     sdLog("Skypro v0.0.3 (SwiftUI + ObjC/C Hybrid · Pure Kernel VHID) launched (pid=%d, screenRec=%d, AX=%d, vhidReady=%d)",
@@ -66,7 +74,14 @@ void sdCorePollSnapshot(SkyProStatusSnapshot *outSnap) {
     int vOn = 0;
     sdVHIDGetStatusSnapshot(&v, &vOn);
     int vhidReady = (vOn && v.connected && !v.version_mismatch && v.kbd_ready && v.pointing_ready) ? 1 : 0;
-    BOOL allReady = (sr && ax && vhidReady);
+    // Force lock (set by uninstall) keeps the effective gate closed even while stale
+    // permissions/VHID status still read ready. Raw fields below stay truthful.
+    // This is a CACHED snapshot observation (fresh=0): it may advance ARMED -> OFFLINE when
+    // unavailable, but can never unlock OFFLINE -> NONE — an out-of-order stale ready read
+    // (sampled before the offline observation) must not release the lock early. Unlocking
+    // after reinstall/activation is driven by the fresh probe in sdCoreProbeVHIDNow().
+    int forceLocked = sdForceLockObserveVHIDReadyEx(vhidReady, 0);
+    BOOL allReady = (!forceLocked && sr && ax && vhidReady);
 
     int prevReady = atomic_load(&gPrerequisitesReady);
     sdSyncPrerequisitesState(allReady);
@@ -105,7 +120,8 @@ void sdCoreSetFrontmostPid(pid_t pid) {
 }
 
 void sdCoreSetMirrorEnabled(bool enabled) {
-    if (!atomic_load(&gPrerequisitesReady)) return;
+    // Both guards reject changes while force-locked (gPrerequisitesReady stays 0 during lock).
+    if (sdForceLockIsActive() || !atomic_load(&gPrerequisitesReady)) return;
     int on = enabled ? 1 : 0;
     atomic_store(&gMirrorEnabled, on);
     sdSavePrefs();
@@ -118,18 +134,53 @@ void sdCoreSetMirrorEnabled(bool enabled) {
 }
 
 void sdCoreSetVHIDInputEnabled(bool enabled) {
-    if (!atomic_load(&gPrerequisitesReady)) return;
+    if (sdForceLockIsActive() || !atomic_load(&gPrerequisitesReady)) return;
     sdSetInputMode(enabled ? SDInputModeKarabinerVHID : SDInputModeOff);
 }
 
 void sdCoreForceLockAndClearMirrors(void) {
+    // Latch the force lock BEFORE clearing state: the 0.6s snapshot poll must not recompute
+    // allReady=true from still-ready Screen Recording/AX/VHID readings during driver teardown.
+    // Lock lifecycle:
+    //   1. Uninstall confirmation calls this -> ARMED. Cached VHID "ready" readings are ignored.
+    //      gMirrorEnabled/gInputMode preferences are preserved (only live mirrors/taps are cleared)
+    //      so protection resumes on unlock.
+    //   2. Once VHID is observed unavailable (fresh probe or cached poll !ready) -> OFFLINE.
+    //   3. Reinstall/activate later calls sdCoreProbeVHIDNow() while OFFLINE -> fresh ready
+    //      observation unlocks (NONE); the next poll opens the gate and wakes capture.
+    //   4. If the uninstall script is canceled (admin auth -128) or fails (rc != 0), Swift calls
+    //      sdCoreReleaseForceLock() + sdCoreProbeVHIDNow() to roll back the latch and re-evaluate
+    //      live prerequisites (a partially removed driver still reports !ready and stays closed).
+    // Probing right after a successful uninstall cannot unlock because it never saw offline->ready.
+    sdForceLockEngage();
     sdSyncPrerequisitesState(NO);
     sdMirrorClearAllOnMain();
 }
 
+void sdCoreReleaseForceLock(void) {
+    // Explicit rollback for an uninstall that was canceled or failed (rc != 0). Clear the latch
+    // only; never open the gate here. The caller follows with sdCoreProbeVHIDNow()/refreshNow(),
+    // which recomputes allReady from the live status (driver partially removed => still !ready).
+    sdForceLockRelease();
+}
+
 void sdCoreProbeVHIDNow(void) {
+    // Serialize probe+observe so fresh observations are ordered relative to each other.
+    pthread_mutex_lock(&gForceLockProbeLock);
     sdVHIDProbeStatus();
     sdVHIDRefreshRegistryIDs();
+    int vhidReady = sdVHIDIsReady();
+    // fresh=1: this is the ONLY observation class allowed to unlock OFFLINE -> NONE.
+    // Uninstall after rc==0: if the driver still reports ready (simulated success) the lock
+    // stays ARMED because no offline observation happened yet; offline is picked up by a later
+    // fresh probe or cached poll (!ready => OFFLINE). Install/activate after offline: the fresh
+    // ready probe clears OFFLINE -> NONE so refreshNow()/poll can reopen the gate.
+    int forceLocked = sdForceLockObserveVHIDReadyEx(vhidReady, 1);
+    pthread_mutex_unlock(&gForceLockProbeLock);
+    if (forceLocked) {
+        // Defensive: keep the prerequisite gate closed while force-locked.
+        sdSyncPrerequisitesState(NO);
+    }
 }
 
 void sdCoreRequestScreenRecordingPermission(void) {
