@@ -48,6 +48,36 @@ extern _Atomic int   gTapLevel; // 0=none, 1=session, 3=annotated-single, 4=adap
 extern _Atomic int   gAXTrusted;
 extern _Atomic int   gMirrorWindows;
 
+// Force-lock state machine, engaged when the user uninstalls the Kernel Virtual HID driver.
+// While active the prerequisite gate must remain closed even if Screen Recording/AX/VHID
+// still report ready from cached pre-uninstall state. Transitions:
+//   NONE -> ARMED      sdForceLockEngage() at uninstall click (stale cached ready is ignored)
+//   ARMED -> OFFLINE   VHID unavailable observed (fresh probe or snapshot poll; only when !ready)
+//   OFFLINE -> NONE    ONLY a fresh on-demand probe (sdCoreProbeVHIDNow -> Observe...Ex(..., 1))
+//                      sees VHID ready again (reinstall/activation). Cached snapshot poll
+//                      observations never unlock, so an out-of-order snapshot read sampled
+//                      before the offline observation cannot release the lock early.
+//   any -> NONE        sdForceLockRelease() explicit rollback for canceled/failed uninstall.
+// Atomic process-lifetime state (survives every snapshot refresh); after an app relaunch a
+// genuinely uninstalled driver reports unavailable, which keeps the gate closed as well.
+#define SD_FORCE_LOCK_NONE    0 // unlocked, normal operation
+#define SD_FORCE_LOCK_ARMED   1 // locked; waiting to observe VHID unavailable (stale ready ignored)
+#define SD_FORCE_LOCK_OFFLINE 2 // locked; VHID observed unavailable; waiting for a fresh ready probe
+extern _Atomic int gForceLockState;
+
+void sdForceLockEngage(void);
+// Explicit rollback (uninstall script canceled/failed). Unconditionally returns to NONE and
+// logs; the caller must re-probe/refresh so the gate is recomputed from live prerequisites.
+void sdForceLockRelease(void);
+// Feed the latest raw VHID readiness observation into the force-lock state machine.
+// fresh != 0 only for an on-demand probe (sdCoreProbeVHIDNow); cached snapshot polls pass 0 and
+// may only advance ARMED -> OFFLINE, never unlock OFFLINE -> NONE.
+// Returns 1 while the force lock remains active, 0 when unlocked (or never engaged).
+int  sdForceLockObserveVHIDReadyEx(int vhidReady, int fresh);
+// Backwards-compatible wrapper for cached (non-fresh) observations.
+int  sdForceLockObserveVHIDReady(int vhidReady);
+int  sdForceLockIsActive(void);
+
 // Telemetry counters
 extern _Atomic unsigned long long gCapturedFrames;
 extern _Atomic unsigned long long gCaptureFails;

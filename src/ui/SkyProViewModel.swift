@@ -27,7 +27,8 @@ final class SkyProViewModel: ObservableObject {
     @Published var isCheckingUpdates = false
     @Published var autoCheckUpdates: Bool = {
         let ud = UserDefaults.standard
-        if ud.object(forKey: "SDAutoCheckUpdates") == nil { return true }
+        // Opt-in only: default off so first launch performs zero network requests.
+        if ud.object(forKey: "SDAutoCheckUpdates") == nil { return false }
         return ud.bool(forKey: "SDAutoCheckUpdates")
     }()
 
@@ -382,18 +383,6 @@ final class SkyProViewModel: ObservableObject {
 
     // MARK: - Permissions (with System Settings Docked Drag Helper)
 
-    private func clearStaleTCCEntry(service: String) {
-        guard let bid = Bundle.main.bundleIdentifier, !bid.isEmpty else { return }
-        let p = Process()
-        p.executableURL = URL(fileURLWithPath: "/usr/bin/tccutil")
-        p.arguments = ["reset", service, bid]
-        p.standardOutput = FileHandle.nullDevice
-        p.standardError = FileHandle.nullDevice
-        try? p.run()
-        p.waitUntilExit()
-        sdCoreLogMessage("tccutil reset \(service) \(bid) rc=\(p.terminationStatus)")
-    }
-
     func authorizeScreenRecording() {
         screenRecAuthPending = true
         if !screenRecordingReady {
@@ -406,7 +395,6 @@ final class SkyProViewModel: ObservableObject {
                 restartApp()
                 return
             }
-            clearStaleTCCEntry(service: "ScreenCapture")
         }
         sdCoreRequestScreenRecordingPermission()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture") {
@@ -421,9 +409,6 @@ final class SkyProViewModel: ObservableObject {
     }
 
     func authorizeAccessibility() {
-        if !accessibilityReady {
-            clearStaleTCCEntry(service: "Accessibility")
-        }
         sdCoreRequestAccessibilityPermission()
         if let url = URL(string: "x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility") {
             NSWorkspace.shared.open(url)
@@ -555,21 +540,21 @@ final class SkyProViewModel: ObservableObject {
         guard !isDriverBusy else { return }
         let alert = NSAlert()
         alert.alertStyle = .warning
-        alert.messageText = l10n.s("确认一键卸载内核虚拟 HID 驱动？", "Uninstall Kernel Virtual HID Driver?")
+        alert.messageText = l10n.s("确认卸载 Skypro 内核驱动组件？", "Uninstall Skypro Kernel Driver Components?")
         alert.informativeText = l10n.s(
             """
-            将完整停用并清理以下全部组件：
-            • Karabiner-DriverKit-VirtualHIDDevice 系统扩展
-            • 全部随机 UUID 与历史 LaunchDaemon 后台服务
+            将停用并清理 Skypro 安装的驱动组件：
+            • Skypro 的随机 UUID 与历史 LaunchDaemon 后台服务
             • 安装期 UUID 支持目录、桥接程序、Socket 与守护日志
+            • 若 Karabiner-DriverKit-VirtualHIDDevice 由 Skypro 安装，将一并停用并卸载；若检测到已有独立 Karabiner 安装，则会保留
 
             卸载后 Skypro 将锁定功能，直到重新安装内核驱动。
             """,
             """
-            This will deactivate and completely remove:
-            • Karabiner-DriverKit-VirtualHIDDevice system extension
-            • All UUID & legacy LaunchDaemons
+            This will deactivate and remove the driver components installed by Skypro:
+            • Skypro's UUID & legacy LaunchDaemons
             • UUID support directory, bridge binary, socket, and daemon logs
+            • Karabiner-DriverKit-VirtualHIDDevice is deactivated and removed only if Skypro installed it; an existing standalone Karabiner installation is preserved
 
             Skypro will lock until the kernel driver is reinstalled.
             """
@@ -587,29 +572,36 @@ final class SkyProViewModel: ObservableObject {
         isDriverBusy = true
         sdCoreForceLockAndClearMirrors()
         refreshNow(forceNotify: true)
-        showToast(l10n.s("正在停用并彻底卸载内核驱动…", "Deactivating & uninstalling kernel driver…"), duration: 15.0)
+        showToast(l10n.s("正在卸载 Skypro 驱动组件…", "Uninstalling Skypro driver components…"), duration: 15.0)
         let promptStr = l10n.s(
-            "Skypro 需要管理员权限完整卸载内核虚拟 HID 驱动与后台服务",
-            "Skypro needs administrator privileges to uninstall the Kernel Virtual HID driver"
+            "Skypro 需要管理员权限卸载其内核虚拟 HID 驱动组件与后台服务",
+            "Skypro needs administrator privileges to uninstall its Kernel Virtual HID driver components and background services"
         )
 
         actionQueue.async { [weak self] in
-            _ = Self.runKarabinerManager("deactivate")
-            usleep(600_000)
-
+            // Let uninstall_vhid.sh decide whether to deactivate the shared Karabiner extension
+            // based on the install manifest (preserving pre-existing Karabiner installations).
             let (rc, errStr) = Self.runPrivilegedScript(
                 scriptPath: scriptPath,
-                args: "--skip-deactivate",
+                args: "",
                 prompt: promptStr
             )
-            sdCoreProbeVHIDNow()
+            if rc == 0 {
+                sdCoreProbeVHIDNow()
+            } else {
+                // Canceled/denied admin auth or script failure: roll back the force-lock latch
+                // so live readiness can reopen the gate. The fresh probe below still reports
+                // vhidReady=0 if the driver was partially removed, keeping the gate closed.
+                sdCoreReleaseForceLock()
+                sdCoreProbeVHIDNow()
+            }
 
             Task { @MainActor [weak self] in
                 guard let self = self else { return }
                 self.isDriverBusy = false
                 self.refreshNow(forceNotify: true)
                 if rc == 0 {
-                    self.showToast(self.l10n.s("内核驱动与全部残留已完整卸载", "Kernel driver completely uninstalled"))
+                    self.showToast(self.l10n.s("Skypro 驱动组件与残留已卸载", "Skypro driver components and leftovers removed"))
                 } else {
                     sdCoreLogMessage("one-click vhid uninstall failed rc=\(rc) err=\(errStr)")
                     let canceled = errStr.contains("-128") || errStr.contains("User canceled")
@@ -683,8 +675,18 @@ final class SkyProViewModel: ObservableObject {
         }
         let cfg = NSWorkspace.OpenConfiguration()
         cfg.activates = true
+        var testerEnv: [String: String] = [:]
         if let cSock = sdCoreControlSocketPath(), cSock[0] != 0 {
-            cfg.environment = ["SKYPRO_CONTROL_SOCK": String(cString: cSock)]
+            testerEnv["SKYPRO_CONTROL_SOCK"] = String(cString: cSock)
+        }
+        // Keep explicit E2E log-path overrides in sync when launching Test Lab from Skypro.
+        for key in ["SKYPRO_E2E_TARGET_LOG", "SKYDRIVER_E2E_TARGET_LOG"] {
+            if let value = ProcessInfo.processInfo.environment[key], !value.isEmpty {
+                testerEnv[key] = value
+            }
+        }
+        if !testerEnv.isEmpty {
+            cfg.environment = testerEnv
         }
         NSWorkspace.shared.openApplication(at: target, configuration: cfg) { [weak self] _, err in
             if let err = err {

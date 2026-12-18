@@ -20,17 +20,68 @@ done
 PKG_VER="9.0.0"
 PKG_NAME="Karabiner-DriverKit-VirtualHIDDevice-${PKG_VER}.pkg"
 PKG_URL="https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/raw/main/dist/${PKG_NAME}"
+# Pinned integrity + signing identity for Karabiner-DriverKit-VirtualHIDDevice v9.0.0.
+# The download URL above is mutable; this SHA-256 and the Developer ID Installer team check in
+# verify_karabiner_pkg() are the security boundary. When upgrading PKG_VER, update BOTH constants
+# together after verifying the new notarized package with shasum + pkgutil --check-signature.
+KARABINER_PKG_SHA256="854caad5ccd5bbcd06614bb7421b2202f328816cc3a14cb0a7fbb80c680fcc24"
+KARABINER_TEAM_ID="G43BCU2T37"
 KARABINER_DAEMON="/Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/Applications/Karabiner-VirtualHIDDevice-Daemon.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Daemon"
 KARABINER_MGR="/Applications/.Karabiner-VirtualHIDDevice-Manager.app/Contents/MacOS/Karabiner-VirtualHIDDevice-Manager"
 MANIFEST_PLIST="/Library/Preferences/com.skypro.app.plist"
 TMP_DL_DIR=""
+KARABINER_PKG_INSTALLED=0
+PREV_KARABINER_PKG_INSTALLED=0
+NEED_KARABINER_PKG=0
+PKG_LOCAL=""
+PKG_DOWNLOADED=0
+SUPPORT_DIR=""
+LOG_DIR=""
+KPLIST=""
+BPLIST=""
+SUPPORT_DIR_CREATED=0
+LOG_DIR_CREATED=0
+KPLIST_CREATED=0
+BPLIST_CREATED=0
+MANIFEST_UUID_WRITTEN=0
 
 cleanup_tmp() {
   if [[ -n "${TMP_DL_DIR:-}" && -d "${TMP_DL_DIR:-}" ]]; then
-    rm -rf "$TMP_DL_DIR"
+    rm -rf -- "$TMP_DL_DIR" || true
   fi
 }
-trap cleanup_tmp EXIT
+
+# Clean up only paths created by this run if it fails before the final manifest records them.
+# Any previous installation was already removed by cleanup_previous, and the new UUID paths
+# are freshly generated, so these never refer to a previous installation's paths.
+cleanup_failed_install() {
+  local rc="$1"
+  [[ "$rc" -ne 0 ]] || return 0
+  [[ "$MANIFEST_UUID_WRITTEN" -eq 0 ]] || return 0
+  if [[ "$BPLIST_CREATED" -eq 1 && -n "$BPLIST" ]]; then
+    launchctl bootout system "$BPLIST" 2>/dev/null || true
+    rm -f -- "$BPLIST" || true
+  fi
+  if [[ "$KPLIST_CREATED" -eq 1 && -n "$KPLIST" ]]; then
+    launchctl bootout system "$KPLIST" 2>/dev/null || true
+    rm -f -- "$KPLIST" || true
+  fi
+  if [[ "$LOG_DIR_CREATED" -eq 1 && -n "$LOG_DIR" ]]; then
+    rm -rf -- "$LOG_DIR" || true
+  fi
+  if [[ "$SUPPORT_DIR_CREATED" -eq 1 && -n "$SUPPORT_DIR" ]]; then
+    rm -rf -- "$SUPPORT_DIR" || true
+  fi
+}
+
+cleanup_on_exit() {
+  local rc=$?
+  trap - EXIT
+  cleanup_tmp
+  cleanup_failed_install "$rc" || true
+  exit "$rc"
+}
+trap cleanup_on_exit EXIT
 
 if [[ "$(id -u)" -ne 0 ]]; then
   echo "Please run with sudo: sudo $0"
@@ -47,9 +98,53 @@ read_pref() {
   fi
 }
 
+verify_karabiner_pkg() {
+  local pkg="$1"
+  if [[ ! -f "$pkg" ]]; then
+    echo "ERROR: Karabiner driver package not found." >&2
+    return 1
+  fi
+  local actual
+  if ! actual="$(shasum -a 256 "$pkg" | awk '{print $1}')"; then
+    echo "ERROR: failed to compute SHA-256 of Karabiner driver package." >&2
+    return 1
+  fi
+  if [[ "$actual" != "$KARABINER_PKG_SHA256" ]]; then
+    echo "ERROR: Karabiner driver package SHA-256 mismatch (expected ${KARABINER_PKG_SHA256}, got ${actual})." >&2
+    return 1
+  fi
+  local sig=""
+  if ! sig="$(pkgutil --check-signature "$pkg" 2>&1)"; then
+    echo "ERROR: pkgutil --check-signature failed for Karabiner driver package." >&2
+    printf '%s\n' "$sig" | grep -E 'Status:|Notarization:|Developer ID|TeamIdentifier' >&2 || true
+    return 1
+  fi
+  if [[ "$sig" != *"Developer ID Installer"* || "$sig" != *"$KARABINER_TEAM_ID"* ]]; then
+    echo "ERROR: Karabiner driver package is not signed by the expected Developer ID Installer (team ${KARABINER_TEAM_ID})." >&2
+    printf '%s\n' "$sig" | grep -E 'Status:|Notarization:|Developer ID|TeamIdentifier' >&2 || true
+    return 1
+  fi
+  return 0
+}
+
+# Strictly validate endpoint file content: only "/tmp/.<uuidv4>.sock" is accepted.
+# The endpoint file is writable by the allowed non-root uid, so its content is
+# untrusted; a loose /tmp/.*.sock glob could also match paths containing "/" or "..".
+is_valid_bridge_sock_path() {
+  local p="${1:-}"
+  [[ ${#p} -eq 47 && "$p" == /tmp/.* && "$p" == *.sock ]] || return 1
+  local re='^/tmp/\.[0123456789abcdef]{8}-[0123456789abcdef]{4}-4[0123456789abcdef]{3}-[89ab][0123456789abcdef]{3}-[0123456789abcdef]{12}\.sock$'
+  [[ "$p" =~ $re ]]
+}
+
 # Clean up any previous UUID-based or legacy fixed-path installation before installing fresh UUIDs
 cleanup_previous() {
-  local old_bplist old_kplist old_support old_log old_ep old_sock
+  local old_bplist old_kplist old_support old_log old_ep old_sock prev_kpkg
+  # Preserve package ownership recorded by a previous Skypro install across reinstall.
+  prev_kpkg="$(read_pref SDInstallKarabinerPkgInstalled)"
+  if [[ "$prev_kpkg" == "true" || "$prev_kpkg" == "1" || "$prev_kpkg" == "YES" ]]; then
+    PREV_KARABINER_PKG_INSTALLED=1
+  fi
   old_bplist="$(read_pref SDInstallBridgePlist)"
   old_kplist="$(read_pref SDInstallKarabinerPlist)"
   old_support="$(read_pref SDInstallSupportDir)"
@@ -70,9 +165,9 @@ cleanup_previous() {
   done
 
   if [[ -n "$old_ep" && -f "$old_ep" ]]; then
-    old_sock="$(tr -d '\r\n' < "$old_ep" 2>/dev/null || true)"
-    if [[ "$old_sock" == /tmp/.*.sock ]]; then
-      rm -f "$old_sock"
+    old_sock="$(tr -d '[:space:]' < "$old_ep" 2>/dev/null || true)"
+    if is_valid_bridge_sock_path "$old_sock"; then
+      rm -f -- "$old_sock" 2>/dev/null || true
     fi
   fi
   if [[ -n "$old_support" && "$old_support" == "/Library/Application Support/"* && "$old_support" != "/Library/Application Support/" ]]; then
@@ -82,7 +177,8 @@ cleanup_previous() {
   pkill -x SkyproHIDBridge 2>/dev/null || true
   pkill -x SkyProHIDBridge 2>/dev/null || true
   pkill -x SkyDriverHIDBridge 2>/dev/null || true
-  pkill -x Karabiner-VirtualHIDDevice-Daemon 2>/dev/null || true
+  # Do NOT kill the shared Karabiner daemon by name here: an unrelated Karabiner installation may
+  # own that process. Our own UUID LaunchDaemon was already stopped via launchctl bootout above.
   if [[ -n "$old_log" && "$old_log" == "/Library/Logs/"* && "$old_log" != "/Library/Logs/" ]]; then
     rm -rf "$old_log"
   fi
@@ -91,7 +187,52 @@ cleanup_previous() {
          "/Library/Application Support/SkyDriver" "/Library/Logs/SkyDriver"
 }
 
+# Resolve and cryptographically verify the Karabiner driver package BEFORE removing any
+# previous Skypro installation. A missing, corrupt, or untrusted package must leave the
+# existing installation untouched.
+NEED_KARABINER_PKG=0
+if [[ ! -x "$KARABINER_DAEMON" || ! -x "$KARABINER_MGR" ]]; then
+  NEED_KARABINER_PKG=1
+  if [[ -n "$PKG_ARG" && -f "$PKG_ARG" ]]; then
+    PKG_LOCAL="$PKG_ARG"
+  elif [[ -f "$DIR/$PKG_NAME" ]]; then
+    PKG_LOCAL="$DIR/$PKG_NAME"
+  elif [[ -f "$DIR/../Resources/$PKG_NAME" ]]; then
+    PKG_LOCAL="$DIR/../Resources/$PKG_NAME"
+  elif [[ -f "$DIR/../$PKG_NAME" ]]; then
+    PKG_LOCAL="$DIR/../$PKG_NAME"
+  else
+    TMP_DL_DIR="$(mktemp -d)"
+    PKG_LOCAL="${TMP_DL_DIR}/${PKG_NAME}"
+    echo "Downloading notarized Karabiner driver package..."
+    curl -fsSL --retry 2 "$PKG_URL" -o "$PKG_LOCAL"
+    PKG_DOWNLOADED=1
+  fi
+  if ! verify_karabiner_pkg "$PKG_LOCAL"; then
+    if [[ "$PKG_DOWNLOADED" -eq 1 ]]; then
+      rm -f -- "$PKG_LOCAL"
+      rm -rf -- "$TMP_DL_DIR"
+      TMP_DL_DIR=""
+    fi
+    echo "ERROR: refusing to install unverified Karabiner driver package." >&2
+    exit 1
+  fi
+fi
+
 cleanup_previous
+
+# Resolve the console GUI user once: used for extension activation and HID bridge --allow-uid.
+CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
+CONSOLE_UID=""
+if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then
+  CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
+fi
+if [[ -z "$CONSOLE_UID" && -n "${SUDO_UID:-}" && "${SUDO_UID:-0}" != "0" ]]; then
+  CONSOLE_UID="$SUDO_UID"
+fi
+if [[ -n "$CONSOLE_UID" && ! "$CONSOLE_UID" =~ ^[0-9]+$ ]]; then
+  CONSOLE_UID=""
+fi
 
 # Generate fresh per-installation UUIDs for every path outside /Applications/Skypro.app
 SUPPORT_UUID="$(new_uuid)"
@@ -120,45 +261,45 @@ KARABINER_ERR="${LOG_DIR}/${KARABINER_ERR_UUID}.log"
 KPLIST="/Library/LaunchDaemons/${KARABINER_LABEL}.plist"
 BPLIST="/Library/LaunchDaemons/${BRIDGE_LABEL}.plist"
 
+SUPPORT_DIR_CREATED=1
+LOG_DIR_CREATED=1
 mkdir -p "$SUPPORT_DIR" "$LOG_DIR"
 chown root:wheel "$SUPPORT_DIR" "$LOG_DIR"
 chmod 755 "$SUPPORT_DIR"
 chmod 700 "$LOG_DIR"
 
 echo "=== [1/4] Checking/installing Karabiner-DriverKit-VirtualHIDDevice v${PKG_VER} ==="
-if [[ ! -x "$KARABINER_DAEMON" || ! -x "$KARABINER_MGR" ]]; then
-  PKG_LOCAL=""
-  if [[ -n "$PKG_ARG" && -f "$PKG_ARG" ]]; then
-    PKG_LOCAL="$PKG_ARG"
-  elif [[ -f "$DIR/$PKG_NAME" ]]; then
-    PKG_LOCAL="$DIR/$PKG_NAME"
-  elif [[ -f "$DIR/../Resources/$PKG_NAME" ]]; then
-    PKG_LOCAL="$DIR/../Resources/$PKG_NAME"
-  elif [[ -f "$DIR/../$PKG_NAME" ]]; then
-    PKG_LOCAL="$DIR/../$PKG_NAME"
-  else
-    TMP_DL_DIR="$(mktemp -d)"
-    PKG_LOCAL="${TMP_DL_DIR}/${PKG_NAME}"
-    echo "Downloading notarized package: ${PKG_URL}"
-    curl -fL --retry 2 "$PKG_URL" -o "$PKG_LOCAL"
-  fi
-  echo "Installing ${PKG_LOCAL}..."
+KARABINER_PKG_INSTALLED=0
+if [[ "$NEED_KARABINER_PKG" -eq 1 ]]; then
+  echo "Installing verified Karabiner DriverKit package..."
   installer -pkg "$PKG_LOCAL" -target /
+  KARABINER_PKG_INSTALLED=1
+  # Persist ownership immediately so a later install failure cannot lose the record that this
+  # script installed the shared Karabiner package (uninstall_vhid.sh relies on this key).
+  cat > "$MANIFEST_PLIST" <<EOF
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>SDInstallKarabinerPkgInstalled</key>
+    <true/>
+</dict>
+</plist>
+EOF
+  chown root:wheel "$MANIFEST_PLIST"
+  chmod 644 "$MANIFEST_PLIST"
 else
+  if [[ "$PREV_KARABINER_PKG_INSTALLED" -eq 1 ]]; then
+    KARABINER_PKG_INSTALLED=1
+  fi
   echo "Karabiner VirtualHIDDevice already installed; skipping .pkg."
 fi
 
 echo "=== [2/4] DriverKit system extension activation ==="
 if [[ "$SKIP_ACTIVATE" -eq 0 ]]; then
   echo "Requesting DriverKit system extension activation..."
-  CONSOLE_USER="$(stat -f%Su /dev/console 2>/dev/null || true)"
-  if [[ -n "$CONSOLE_USER" && "$CONSOLE_USER" != "root" && "$CONSOLE_USER" != "loginwindow" ]]; then
-    CONSOLE_UID="$(id -u "$CONSOLE_USER" 2>/dev/null || true)"
-    if [[ -n "$CONSOLE_UID" ]]; then
-      launchctl asuser "$CONSOLE_UID" "$KARABINER_MGR" activate 2>/dev/null || "$KARABINER_MGR" activate || true
-    else
-      "$KARABINER_MGR" activate || true
-    fi
+  if [[ -n "$CONSOLE_UID" ]]; then
+    launchctl asuser "$CONSOLE_UID" "$KARABINER_MGR" activate 2>/dev/null || "$KARABINER_MGR" activate || true
   else
     "$KARABINER_MGR" activate || true
   fi
@@ -167,6 +308,7 @@ else
 fi
 
 echo "=== [3/4] Installing UUID-randomized Karabiner Daemon LaunchDaemon ==="
+KPLIST_CREATED=1
 cat > "$KPLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -217,6 +359,17 @@ cp "$BRIDGE_SRC" "$BRIDGE_DST"
 chown root:wheel "$BRIDGE_DST"
 chmod 755 "$BRIDGE_DST"
 
+# Only the console GUI user may connect to the bridge socket (root peer is rejected otherwise).
+ALLOW_UID_XML=""
+if [[ -n "$CONSOLE_UID" ]]; then
+  ALLOW_UID_XML="        <string>--allow-uid</string>
+        <string>${CONSOLE_UID}</string>
+"
+else
+  echo "Warning: could not determine console user; omitting --allow-uid (bridge falls back to /dev/console owner)." >&2
+fi
+
+BPLIST_CREATED=1
 cat > "$BPLIST" <<EOF
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -233,7 +386,7 @@ cat > "$BPLIST" <<EOF
         <string>${EP_FILE}</string>
         <string>--log</string>
         <string>${BRIDGE_LOG}</string>
-    </array>
+${ALLOW_UID_XML}    </array>
     <key>RunAtLoad</key>
     <true/>
     <key>KeepAlive</key>
@@ -247,6 +400,12 @@ cat > "$BPLIST" <<EOF
 EOF
 chown root:wheel "$BPLIST"
 chmod 644 "$BPLIST"
+
+if [[ "$KARABINER_PKG_INSTALLED" -eq 1 ]]; then
+  KARABINER_PKG_INSTALLED_XML="<true/>"
+else
+  KARABINER_PKG_INSTALLED_XML="<false/>"
+fi
 
 # Write UUID manifest XML plist directly (immune to cfprefsd caching across install/uninstall)
 cat > "$MANIFEST_PLIST" <<EOF
@@ -268,11 +427,14 @@ cat > "$MANIFEST_PLIST" <<EOF
     <string>${KARABINER_LABEL}</string>
     <key>SDInstallKarabinerPlist</key>
     <string>${KPLIST}</string>
+    <key>SDInstallKarabinerPkgInstalled</key>
+    ${KARABINER_PKG_INSTALLED_XML}
 </dict>
 </plist>
 EOF
 chown root:wheel "$MANIFEST_PLIST"
 chmod 644 "$MANIFEST_PLIST"
+MANIFEST_UUID_WRITTEN=1
 
 launchctl bootout system "$BPLIST" 2>/dev/null || true
 launchctl bootstrap system "$BPLIST"

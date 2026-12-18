@@ -23,6 +23,12 @@ static int             gRelayHead  = 0;
 static int             gRelayTail  = 0;
 static int             gRelayCount = 0;
 
+// ResetAll/overflow epoch. Incremented under gRelayLock whenever a ResetAll barrier is
+// enqueued. Every queued item is tagged with the epoch at enqueue time; the worker
+// discards any popped item whose tag is stale. Atomic so convergence loops can poll
+// it lock-free while they run outside gRelayLock.
+static _Atomic uint64_t gRelayEpoch = 1;
+
 // Synchronous queued modifier/key prediction (protected by gRelayLock)
 // Eliminates cross-thread race where a rapid FlagsChanged release could be misclassified as a no-op.
 static uint8_t gQueuedExplicitModMask = 0;
@@ -124,26 +130,117 @@ int sdRelayIsNoopFlagsChanged(uint8_t newMod) {
     return noop;
 }
 
+static BOOL relayEpochIsCurrent(uint64_t generation) {
+    return atomic_load_explicit(&gRelayEpoch, memory_order_acquire) == generation;
+}
+
+// Remove the item at logical offset (0 = oldest) from the ring, preserving order.
+static void relayRemoveAtLocked(int logicalIdx) {
+    if (logicalIdx <= 0) {
+        gRelayHead = (gRelayHead + 1) % SD_RELAY_QUEUE_CAP;
+        gRelayCount--;
+        return;
+    }
+    for (int i = logicalIdx; i < gRelayCount - 1; i++) {
+        int dst = (gRelayHead + i) % SD_RELAY_QUEUE_CAP;
+        int src = (gRelayHead + i + 1) % SD_RELAY_QUEUE_CAP;
+        gRelayQueue[dst] = gRelayQueue[src];
+    }
+    gRelayTail = (gRelayTail + SD_RELAY_QUEUE_CAP - 1) % SD_RELAY_QUEUE_CAP;
+    gRelayCount--;
+}
+
+// Overflow step 1: MouseMove items are absolute-position updates, so the oldest one is
+// the only queued item that can be evicted without losing a state transition.
+static BOOL relayEvictOldestMouseMoveLocked(void) {
+    for (int i = 0; i < gRelayCount; i++) {
+        int idx = (gRelayHead + i) % SD_RELAY_QUEUE_CAP;
+        if (gRelayQueue[idx].kind == SDRelayMouseMove) {
+            relayRemoveAtLocked(i);
+            return YES;
+        }
+    }
+    return NO;
+}
+
+// Authoritative ResetAll barrier (caller must hold gRelayLock).
+// Invariants:
+//   * The epoch is incremented before the queue is replaced, so any item the worker
+//     already popped is stale and is discarded without touching the reset flag.
+//   * gAbortConverge is asserted here and cleared ONLY by the worker when it processes
+//     the ResetAll item belonging to the current epoch. Non-Reset item paths never
+//     clear it.
+//   * Queued prediction state is zeroed to match the reset.
+static uint64_t relayEnqueueResetLocked(void) {
+    atomic_store_explicit(&gAbortConverge, 1, memory_order_release);
+    uint64_t epoch = atomic_fetch_add_explicit(&gRelayEpoch, 1, memory_order_acq_rel) + 1;
+
+    gQueuedExplicitModMask = 0;
+    gQueuedModMask         = 0;
+    memset(gQueuedKeys6, 0, sizeof(gQueuedKeys6));
+
+    SDRelayItem it;
+    memset(&it, 0, sizeof(it));
+    it.kind       = SDRelayResetAll;
+    it.generation = epoch;
+    gRelayHead    = 0;
+    gRelayTail    = 1;
+    gRelayCount   = 1;
+    gRelayQueue[0] = it;
+    return epoch;
+}
+
 int sdRelayEnqueue(const SDRelayItem *it) {
     pthread_mutex_lock(&gRelayLock);
-    if (it->kind == SDRelayKeyDown || it->kind == SDRelayKeyUp || it->kind == SDRelayFlags) {
-        applyKbdEventToState(it, &gQueuedExplicitModMask, &gQueuedModMask, gQueuedKeys6);
+
+    if (it->kind == SDRelayResetAll) {
+        (void)relayEnqueueResetLocked();
+        pthread_cond_signal(&gRelayCond);
+        pthread_mutex_unlock(&gRelayLock);
+        return 0;
     }
 
-    // Coalesce consecutive MouseMove items to avoid cursor lag
+    // Coalesce consecutive MouseMove items to avoid cursor lag.
     if (it->kind == SDRelayMouseMove && gRelayCount > 0) {
         int lastIdx = (gRelayTail + SD_RELAY_QUEUE_CAP - 1) % SD_RELAY_QUEUE_CAP;
         if (gRelayQueue[lastIdx].kind == SDRelayMouseMove) {
-            gRelayQueue[lastIdx] = *it;
+            SDRelayItem queued = *it;
+            queued.generation = atomic_load_explicit(&gRelayEpoch, memory_order_relaxed);
+            gRelayQueue[lastIdx] = queued;
             pthread_mutex_unlock(&gRelayLock);
             return 0;
         }
     }
+
     if (gRelayCount >= SD_RELAY_QUEUE_CAP) {
-        gRelayHead = (gRelayHead + 1) % SD_RELAY_QUEUE_CAP;
-        gRelayCount--;
+        // Queue-full invariant: never silently drop KeyUp/MouseUp/FlagsChanged/ResetAll
+        // or other state transitions.
+        //   1) Evict the oldest MouseMove (droppable absolute-position update).
+        //   2) If the incoming item is a MouseMove too and no older move exists, drop
+        //      this new move; the next move corrects the cursor position and no state
+        //      transition is lost.
+        //   3) Otherwise replace the backlog with a fresh-epoch ResetAll barrier and
+        //      append the incoming item. ResetAll releases every queued key/button/
+        //      modifier, so superseded backlog resets are still honored state-wise and
+        //      the incoming event is never lost.
+        if (!relayEvictOldestMouseMoveLocked()) {
+            if (it->kind == SDRelayMouseMove) {
+                pthread_mutex_unlock(&gRelayLock);
+                return 0;
+            }
+            sdLog("relay queue overflow (cap=%d): replacing backlog with ResetAll barrier before kind=%d",
+                  SD_RELAY_QUEUE_CAP, it->kind);
+            (void)relayEnqueueResetLocked();
+        }
     }
-    gRelayQueue[gRelayTail] = *it;
+
+    if (it->kind == SDRelayKeyDown || it->kind == SDRelayKeyUp || it->kind == SDRelayFlags) {
+        applyKbdEventToState(it, &gQueuedExplicitModMask, &gQueuedModMask, gQueuedKeys6);
+    }
+
+    SDRelayItem queued = *it;
+    queued.generation = atomic_load_explicit(&gRelayEpoch, memory_order_relaxed);
+    gRelayQueue[gRelayTail] = queued;
     gRelayTail = (gRelayTail + 1) % SD_RELAY_QUEUE_CAP;
     gRelayCount++;
     pthread_cond_signal(&gRelayCond);
@@ -152,19 +249,10 @@ int sdRelayEnqueue(const SDRelayItem *it) {
 }
 
 void sdRelayEnqueueResetAll(void) {
-    atomic_store(&gAbortConverge, 1);
-    SDRelayItem it;
-    memset(&it, 0, sizeof(it));
-    it.kind = SDRelayResetAll;
-
+    // Abort an in-flight convergence immediately, before contending on the lock.
+    atomic_store_explicit(&gAbortConverge, 1, memory_order_release);
     pthread_mutex_lock(&gRelayLock);
-    gQueuedExplicitModMask = 0;
-    gQueuedModMask         = 0;
-    memset(gQueuedKeys6, 0, sizeof(gQueuedKeys6));
-    gRelayHead    = 0;
-    gRelayTail    = 1;
-    gRelayCount   = 1;
-    gRelayQueue[0] = it;
+    (void)relayEnqueueResetLocked();
     pthread_cond_signal(&gRelayCond);
     pthread_mutex_unlock(&gRelayLock);
 }
@@ -205,12 +293,21 @@ static int vhidPostKeyboard(uint8_t modifiers, const uint8_t keys6[6]) {
     return sdVHIDRelayRequest(&req);
 }
 
-// Closed-loop adaptive virtual HID cursor convergence (used during drags)
-static int vhidConvergeCursor(double tx, double ty, uint32_t buttons, uint64_t maxBudgetUsec) {
+static BOOL relayItemAborted(const SDRelayItem *it) {
+    return atomic_load_explicit(&gAbortConverge, memory_order_acquire) != 0 ||
+           !relayEpochIsCurrent(it->generation);
+}
+
+// Closed-loop adaptive virtual HID cursor convergence (used during drags).
+// Polls the reset-in-progress flag and epoch each step so a ResetAll stops old reports
+// as soon as possible, even if the worker already popped this item.
+static int vhidConvergeCursor(double tx, double ty, uint32_t buttons,
+                              uint64_t maxBudgetUsec, uint64_t epoch) {
     uint64_t startUsec = sdNowUsec();
     int stallCount = 0;
     for (int step = 0; step < 12; step++) {
-        if (atomic_load(&gAbortConverge)) return 0;
+        if (atomic_load_explicit(&gAbortConverge, memory_order_acquire) ||
+            !relayEpochIsCurrent(epoch)) return 0;
         if (sdNowUsec() - startUsec >= maxBudgetUsec) break;
 
         CGPoint cur = sdReadCursorPos();
@@ -236,12 +333,15 @@ static int vhidConvergeCursor(double tx, double ty, uint32_t buttons, uint64_t m
         if (dx == 0 && fabs(ex) > 1.2) dx = (ex > 0) ? 1 : -1;
         if (dy == 0 && fabs(ey) > 1.2) dy = (ey > 0) ? 1 : -1;
 
+        if (atomic_load_explicit(&gAbortConverge, memory_order_acquire) ||
+            !relayEpochIsCurrent(epoch)) return 0;
         if (vhidPostPointing(buttons, dx, dy, 0, 0) != 0) return -1;
 
         uint64_t t0 = sdNowUsec();
         BOOL moved = NO;
         while (sdNowUsec() - t0 < 8000ULL) {
-            if (atomic_load(&gAbortConverge)) return 0;
+            if (atomic_load_explicit(&gAbortConverge, memory_order_acquire) ||
+                !relayEpochIsCurrent(epoch)) return 0;
             usleep(250);
             CGPoint np = sdReadCursorPos();
             if (fabs(np.x - cur.x) > 0.25 || fabs(np.y - cur.y) > 0.25) {
@@ -297,7 +397,9 @@ static void sdWarpCursorInstant(double tx, double ty, BOOL resetClickChain) {
 
 static void processRelayItem(const SDRelayItem *it) {
     if (it->kind == SDRelayResetAll) {
-        atomic_store(&gAbortConverge,     0);
+        // Only the ResetAll belonging to the current epoch is authoritative. A stale
+        // ResetAll (already superseded by a newer barrier) must not clear the flag.
+        if (!relayEpochIsCurrent(it->generation)) return;
         gRelayButtonsMask     = 0;
         atomic_store(&gActiveVHIDButtons, 0);
         gRelayExplicitModMask = 0;
@@ -312,29 +414,40 @@ static void processRelayItem(const SDRelayItem *it) {
         req.magic = SD_BRIDGE_MAGIC;
         req.op    = SD_BRIDGE_OP_RESET;
         (void)sdVHIDRelayRequest(&req);
+
+        // Only processing the authoritative ResetAll clears "reset in progress".
+        if (relayEpochIsCurrent(it->generation)) {
+            atomic_store_explicit(&gAbortConverge, 0, memory_order_release);
+        }
         return;
     }
+
+    // Stale item from before a ResetAll/overflow barrier, or a reset is in progress:
+    // discard without mutating state and without clearing gAbortConverge.
+    if (relayItemAborted(it)) return;
 
     int isKbd = (it->kind == SDRelayKeyDown || it->kind == SDRelayKeyUp || it->kind == SDRelayFlags);
     if (isKbd) {
         applyKbdEventToState(it, &gRelayExplicitModMask, &gRelayModMask, gRelayKeys6);
         atomic_store(&gActiveVHIDKbdHeld, (gRelayModMask != 0 || keys6HasAny(gRelayKeys6)) ? 1 : 0);
         gLastRelayKbdUsec = sdNowUsec();
-        if (vhidPostKeyboard(gRelayModMask, gRelayKeys6) == 0) {
+        if (!relayItemAborted(it) && vhidPostKeyboard(gRelayModMask, gRelayKeys6) == 0) {
             atomic_fetch_add(&gMode2ARelayCount, 1);
         }
         return;
     }
 
-    atomic_store(&gAbortConverge, 0);
     gLastRelayMouseUsec = sdNowUsec();
     if (it->kind == SDRelayMouseMove) {
         if (gRelayButtonsMask != 0) {
-            if (vhidConvergeCursor(it->x, it->y, gRelayButtonsMask, 45000ULL) == 0) {
+            if (vhidConvergeCursor(it->x, it->y, gRelayButtonsMask, 45000ULL, it->generation) == 0 &&
+                !relayItemAborted(it)) {
                 atomic_fetch_add(&gMode2ARelayCount, 1);
             }
+            if (relayItemAborted(it)) return;
         } else {
             sdWarpCursorInstant(it->x, it->y, NO);
+            if (relayItemAborted(it)) return;
             atomic_fetch_add(&gMode2ARelayCount, 1);
         }
     } else if (it->kind == SDRelayMouseDown) {
@@ -346,8 +459,9 @@ static void processRelayItem(const SDRelayItem *it) {
                                 (nowClick - gLastRelayClickUsec) < 600000ULL);
             sdWarpCursorInstant(it->x, it->y, movedTarget);
         } else {
-            (void)vhidConvergeCursor(it->x, it->y, gRelayButtonsMask, 25000ULL);
+            (void)vhidConvergeCursor(it->x, it->y, gRelayButtonsMask, 25000ULL, it->generation);
         }
+        if (relayItemAborted(it)) return;
         gLastRelayClickX    = it->x;
         gLastRelayClickY    = it->y;
         gLastRelayClickUsec = nowClick;
@@ -357,13 +471,14 @@ static void processRelayItem(const SDRelayItem *it) {
             atomic_fetch_add(&gMode2ARelayCount, 1);
         }
     } else if (it->kind == SDRelayMouseUp) {
-        if (gRelayButtonsMask != 0 && !atomic_load(&gAbortConverge)) {
+        if (gRelayButtonsMask != 0 && !relayItemAborted(it)) {
             CGPoint cur = sdReadCursorPos();
             double d = hypot(it->x - cur.x, it->y - cur.y);
             if (d > 2.0 && d <= 300.0) {
-                (void)vhidConvergeCursor(it->x, it->y, gRelayButtonsMask, 20000ULL);
+                (void)vhidConvergeCursor(it->x, it->y, gRelayButtonsMask, 20000ULL, it->generation);
             }
         }
+        if (relayItemAborted(it)) return;
         gRelayButtonsMask &= ~(uint32_t)it->buttonBit;
         atomic_store(&gActiveVHIDButtons, gRelayButtonsMask);
         if (vhidPostPointing(gRelayButtonsMask, 0, 0, 0, 0) == 0) {
@@ -373,6 +488,7 @@ static void processRelayItem(const SDRelayItem *it) {
         if (gRelayButtonsMask == 0) {
             sdWarpCursorInstant(it->x, it->y, NO);
         }
+        if (relayItemAborted(it)) return;
         if (vhidPostPointing(gRelayButtonsMask, 0, 0, it->wheelY, it->wheelX) == 0) {
             atomic_fetch_add(&gMode2ARelayCount, 1);
         }
@@ -413,7 +529,8 @@ static void *hidRelayThread(void *arg) {
             gRelayHead = (gRelayHead + 1) % SD_RELAY_QUEUE_CAP;
             gRelayCount--;
             while (it.kind == SDRelayMouseMove && gRelayCount > 0 &&
-                   gRelayQueue[gRelayHead].kind == SDRelayMouseMove) {
+                   gRelayQueue[gRelayHead].kind == SDRelayMouseMove &&
+                   gRelayQueue[gRelayHead].generation == it.generation) {
                 it = gRelayQueue[gRelayHead];
                 gRelayHead = (gRelayHead + 1) % SD_RELAY_QUEUE_CAP;
                 gRelayCount--;
@@ -423,6 +540,12 @@ static void *hidRelayThread(void *arg) {
         pthread_mutex_unlock(&gRelayLock);
 
         if (hasItem) {
+            if (!relayEpochIsCurrent(it.generation)) {
+                // Popped before a newer ResetAll/overflow barrier superseded it.
+                // Discard without touching gAbortConverge; the ResetAll item remains
+                // queued (or was already superseded by an even newer one).
+                continue;
+            }
             processRelayItem(&it);
         } else {
             uint64_t now = sdNowUsec();

@@ -28,6 +28,7 @@ _Atomic int   gTapReady           = 0;
 _Atomic int   gTapLevel           = 0;
 _Atomic int   gAXTrusted          = 0;
 _Atomic int   gMirrorWindows      = 0;
+_Atomic int   gForceLockState     = SD_FORCE_LOCK_NONE;
 
 _Atomic unsigned long long gCapturedFrames       = 0;
 _Atomic unsigned long long gCaptureFails         = 0;
@@ -176,4 +177,79 @@ void sdSavePrefs(void) {
     [ud setInteger:atomic_load(&gInputMode) forKey:@"SDInputMode"];
     [ud synchronize];
     pthread_mutex_unlock(&gPrefsLock);
+}
+
+void sdForceLockEngage(void) {
+    // Always reset to ARMED: a fresh uninstall must not accept any ready value cached from
+    // before deactivation as proof of a reinstall.
+    int prev = atomic_exchange_explicit(&gForceLockState,
+                                        SD_FORCE_LOCK_ARMED,
+                                        memory_order_acq_rel);
+    if (prev != SD_FORCE_LOCK_ARMED) {
+        sdLog("force-lock engaged (%d -> %d): prerequisite gate locked until driver reinstall",
+              prev, SD_FORCE_LOCK_ARMED);
+    }
+}
+
+void sdForceLockRelease(void) {
+    // Explicit rollback for a canceled/failed uninstall: clear the latch unconditionally.
+    // The next poll/probe re-evaluates allReady from live prerequisites, so a partially removed
+    // driver (still not ready) keeps the gate closed.
+    int prev = atomic_exchange_explicit(&gForceLockState,
+                                        SD_FORCE_LOCK_NONE,
+                                        memory_order_acq_rel);
+    sdLog("force-lock: explicit release (%d -> %d) after uninstall canceled/failed",
+          prev, SD_FORCE_LOCK_NONE);
+}
+
+int sdForceLockObserveVHIDReadyEx(int vhidReady, int fresh) {
+    int ready = vhidReady ? 1 : 0;
+    int isFresh = fresh ? 1 : 0;
+
+    for (;;) {
+        int st = atomic_load_explicit(&gForceLockState, memory_order_acquire);
+        if (st == SD_FORCE_LOCK_NONE) return 0;
+
+        int desired = st;
+        if (st == SD_FORCE_LOCK_ARMED) {
+            if (!ready) {
+                desired = SD_FORCE_LOCK_OFFLINE;
+            }
+            // ARMED + ready stays ARMED regardless of freshness: this may be stale pre-uninstall
+            // cache data or a simulated-success uninstall; wait until unavailable is observed.
+        } else if (st == SD_FORCE_LOCK_OFFLINE) {
+            if (isFresh && ready) {
+                desired = SD_FORCE_LOCK_NONE;
+            }
+            // OFFLINE + cached ready is ignored: a poll snapshot may have been sampled before
+            // the offline observation (thread scheduling race) and must never unlock early.
+            // OFFLINE + !ready stays OFFLINE until a fresh ready probe observes the reinstall.
+        }
+
+        if (desired == st) return 1;
+
+        int expected = st;
+        if (atomic_compare_exchange_weak_explicit(&gForceLockState, &expected, desired,
+                                                  memory_order_acq_rel, memory_order_acquire)) {
+            if (desired == SD_FORCE_LOCK_OFFLINE) {
+                sdLog("force-lock: VHID unavailable observed, waiting for reinstall (%d -> %d)",
+                      st, desired);
+            } else {
+                sdLog("force-lock: fresh VHID ready probe after offline observed, unlocking (%d -> %d)",
+                      st, desired);
+            }
+            return desired == SD_FORCE_LOCK_NONE ? 0 : 1;
+        }
+        // CAS lost a race with a concurrent engage/release/observation: retry against the latest
+        // state so cached and fresh observations are re-evaluated consistently.
+    }
+}
+
+int sdForceLockObserveVHIDReady(int vhidReady) {
+    // Cached (poll snapshot) observation: can advance ARMED -> OFFLINE but never unlocks.
+    return sdForceLockObserveVHIDReadyEx(vhidReady, 0);
+}
+
+int sdForceLockIsActive(void) {
+    return atomic_load_explicit(&gForceLockState, memory_order_acquire) != SD_FORCE_LOCK_NONE ? 1 : 0;
 }

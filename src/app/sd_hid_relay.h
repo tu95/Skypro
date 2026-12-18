@@ -27,6 +27,9 @@ typedef struct {
     int8_t   wheelX;
     uint16_t keyCode;
     uint64_t cgFlags;
+    // Set by sdRelayEnqueue/sdRelayEnqueueResetAll under the relay lock. The worker
+    // discards items whose generation is older than the current ResetAll epoch.
+    uint64_t generation;
 } SDRelayItem;
 
 // Lock-free readable status for EventTap hot path

@@ -228,8 +228,12 @@ static NSDictionary *sdHandleControlCommand(NSDictionary *req) {
         return sdBuildStatusDict();
     }
     if ([cmd isEqualToString:@"mirror"]) {
-        if (req[@"enabled"] != nil) {
-            int on = [req[@"enabled"] boolValue] ? 1 : 0;
+        id enabledObj = req[@"enabled"];
+        if (enabledObj != nil) {
+            if (![enabledObj isKindOfClass:[NSNumber class]]) {
+                return @{@"ok": @NO, @"error": @"invalid enabled (expected boolean)"};
+            }
+            int on = [(NSNumber *)enabledObj boolValue] ? 1 : 0;
             if (on && !atomic_load(&gPrerequisitesReady)) {
                 return @{@"ok": @NO, @"error": @"prerequisites not ready (Screen Recording, Accessibility, and Kernel Virtual HID required)"};
             }
@@ -261,9 +265,22 @@ static NSDictionary *sdHandleControlCommand(NSDictionary *req) {
         return @{@"ok": @YES, @"mode": [NSString stringWithUTF8String:sdInputModeKey(atomic_load(&gInputMode))]};
     }
     if ([cmd isEqualToString:@"screenshot"]) {
-        NSString *path = req[@"path"];
+        id pathObj = req[@"path"];
+        if (pathObj != nil && ![pathObj isKindOfClass:[NSString class]]) {
+            return @{@"ok": @NO, @"error": @"invalid path (expected string)"};
+        }
+        id rectObj = req[@"rect"];
+        if (rectObj != nil && ![rectObj isKindOfClass:[NSString class]]) {
+            return @{@"ok": @NO, @"error": @"invalid rect (expected string)"};
+        }
+        id widObj = req[@"wid"];
+        if (widObj != nil && ![widObj isKindOfClass:[NSNumber class]]) {
+            return @{@"ok": @NO, @"error": @"invalid wid (expected number)"};
+        }
+
+        NSString *path = (NSString *)pathObj;
         NSString *tmpPrefix = [NSTemporaryDirectory() stringByStandardizingPath];
-        if (![path isKindOfClass:[NSString class]] || path.length == 0) {
+        if (path.length == 0) {
             path = sdMakeTempShotPath();
         }
         NSString *std = [path stringByStandardizingPath];
@@ -271,15 +288,15 @@ static NSDictionary *sdHandleControlCommand(NSDictionary *req) {
         if (!inTmp || [path containsString:@".."]) {
             return @{@"ok": @NO, @"error": @"path must be under /tmp/ or user temp dir"};
         }
-        NSString *rectArg = req[@"rect"];
+        NSString *rectArg = (NSString *)rectObj;
         int rc = -1;
-        if ([rectArg isKindOfClass:[NSString class]] && rectArg.length > 0) {
+        if (rectArg.length > 0) {
             if (!sdIsValidRectArg(rectArg)) {
                 return @{@"ok": @NO, @"error": @"invalid rect format (expected x,y,w,h)"};
             }
             rc = sdTakeScreenshotToPathRect(std, rectArg);
         } else {
-            uint32_t wid = req[@"wid"] ? (uint32_t)[req[@"wid"] unsignedIntValue] : 0;
+            uint32_t wid = widObj ? (uint32_t)[(NSNumber *)widObj unsignedIntValue] : 0;
             rc = sdTakeScreenshotToPathWid(std, wid);
         }
         if (rc != 0) return @{@"ok": @NO, @"error": [NSString stringWithFormat:@"screencapture rc=%d", rc]};
@@ -339,6 +356,7 @@ static int sockWriteAll(int fd, const void *buf, size_t len) {
 
 static ssize_t sockReadLine(int fd, char *buf, size_t cap) {
     size_t total = 0;
+    // Loop invariant: total <= cap - 1, so buf[total] is always in bounds.
     while (total + 1 < cap) {
         ssize_t n = read(fd, buf + total, cap - 1 - total);
         if (n < 0) {
@@ -391,6 +409,21 @@ static void *controlSocketThread(void *arg) {
         if (c < 0) {
             if (errno == EINTR) continue;
             usleep(100000);
+            continue;
+        }
+        // Only accept same-user (or root) peers; the 0600 socket is a second layer of defense.
+        uid_t peerUid = (uid_t)-1;
+        gid_t peerGid = (gid_t)-1;
+        if (getpeereid(c, &peerUid, &peerGid) != 0) {
+            sdLog("control socket: getpeereid failed, rejecting connection: %s", strerror(errno));
+            close(c);
+            continue;
+        }
+        uid_t selfUid = geteuid();
+        if (peerUid != selfUid && peerUid != 0) {
+            sdLog("control socket: rejected peer uid=%u gid=%u (allowed uid=%u or 0)",
+                  (unsigned)peerUid, (unsigned)peerGid, (unsigned)selfUid);
+            close(c);
             continue;
         }
         struct timeval tv = { 3, 0 };

@@ -369,6 +369,8 @@ final class PermissionDockController {
     private var frameCounter = 0
     private var launchGraceFrames = 0
     private var celebrating = false
+    private var grantPollCounter = 0
+    private let grantPollIntervalFrames = 6 // ~10 Hz TCC poll instead of 60 Hz
 
     func show(for kind: DockPermissionKind, onGranted: @escaping () -> Void) {
         dismiss()
@@ -382,6 +384,7 @@ final class PermissionDockController {
         velY = 0
         launchGraceFrames = 120 // 2s grace while System Settings comes to front
         celebrating = false
+        grantPollCounter = grantPollIntervalFrames - 1 // poll on the first tick
 
         let p = NSPanel(
             contentRect: NSRect(x: 0, y: 0, width: panelW, height: panelH),
@@ -437,26 +440,38 @@ final class PermissionDockController {
         onGrantedCallback = nil
         hasInitialPosition = false
         celebrating = false
+        grantPollCounter = 0
     }
 
     private func tick() {
         guard let kind = currentKind else { return }
 
-        if !celebrating && kind.isGranted {
-            celebrating = true
-            state.isGrantedSuccess = true
-            let cb = onGrantedCallback
-            onGrantedCallback = nil
-            cb?()
+        // Poll TCC state at ~10 Hz and skip while the helper is irrelevant/hidden.
+        grantPollCounter += 1
+        if grantPollCounter >= grantPollIntervalFrames {
+            grantPollCounter = 0
+            if !celebrating && isHelperRelevantForGrantPoll() && kind.isGranted {
+                celebrating = true
+                state.isGrantedSuccess = true
+                let cb = onGrantedCallback
+                onGrantedCallback = nil
+                cb?()
 
-            Task { @MainActor [weak self] in
-                try? await Task.sleep(nanoseconds: 900_000_000)
-                guard let self = self, self.celebrating else { return }
-                self.dismiss()
+                Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 900_000_000)
+                    guard let self = self, self.celebrating else { return }
+                    self.dismiss()
+                }
             }
         }
 
         stepSpringFollow(snapImmediately: !hasInitialPosition)
+    }
+
+    private func isHelperRelevantForGrantPoll() -> Bool {
+        if launchGraceFrames > 0 { return true }
+        let frontBundle = NSWorkspace.shared.frontmostApplication?.bundleIdentifier ?? ""
+        return frontBundle == "com.apple.systempreferences" || frontBundle == "com.skypro.app"
     }
 
     private func stepSpringFollow(snapImmediately: Bool) {

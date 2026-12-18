@@ -28,12 +28,41 @@ jobs:
       - name: Show runner info
         run: uname -a && xcodebuild -version && clang --version | head -1 && swiftc --version | head -1
 
-      - name: Fetch notarized Karabiner DriverKit pkg for offline bundling
+      - name: Fetch and verify notarized Karabiner DriverKit package for offline bundling
         run: |
+          set -euo pipefail
+          # Pinned integrity + signing identity for Karabiner-DriverKit-VirtualHIDDevice v9.0.0.
+          # The GitHub raw URL is mutable; this SHA-256 and the Developer ID Installer team check are
+          # the security boundary. When upgrading the bundled driver, update both constants together
+          # (also in build.sh and scripts/install_vhid.sh) after verifying the new notarized package.
+          KARABINER_PKG_SHA256="854caad5ccd5bbcd06614bb7421b2202f328816cc3a14cb0a7fbb80c680fcc24"
+          KARABINER_TEAM_ID="G43BCU2T37"
           mkdir -p resources
           PKG="resources/Karabiner-DriverKit-VirtualHIDDevice-9.0.0.pkg"
-          curl -fL --retry 3 "https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/raw/main/dist/Karabiner-DriverKit-VirtualHIDDevice-9.0.0.pkg" -o "$PKG"
-          pkgutil --check-signature "$PKG"
+          TMP_PKG="$(mktemp "${RUNNER_TEMP:-/tmp}/karabiner_pkg.XXXXXX")"
+          trap 'rm -f "$TMP_PKG"' EXIT
+          curl -fsSL --retry 3 "https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/raw/main/dist/Karabiner-DriverKit-VirtualHIDDevice-9.0.0.pkg" -o "$TMP_PKG"
+          ACTUAL_SHA256="$(shasum -a 256 "$TMP_PKG" | awk '{print $1}')"
+          if [[ "$ACTUAL_SHA256" != "$KARABINER_PKG_SHA256" ]]; then
+            echo "::error::Karabiner package SHA-256 mismatch (expected ${KARABINER_PKG_SHA256}, got ${ACTUAL_SHA256})"
+            rm -f "$TMP_PKG"
+            exit 1
+          fi
+          if ! SIG_OUTPUT="$(pkgutil --check-signature "$TMP_PKG" 2>&1)"; then
+            echo "::error::pkgutil --check-signature failed for Karabiner package"
+            printf '%s\n' "$SIG_OUTPUT" | grep -E 'Status:|Notarization:|Developer ID|TeamIdentifier' >&2 || true
+            rm -f "$TMP_PKG"
+            exit 1
+          fi
+          if [[ "$SIG_OUTPUT" != *"Developer ID Installer"* || "$SIG_OUTPUT" != *"$KARABINER_TEAM_ID"* ]]; then
+            echo "::error::Karabiner package is not signed by the expected Developer ID Installer (team ${KARABINER_TEAM_ID})"
+            printf '%s\n' "$SIG_OUTPUT" | grep -E 'Status:|Notarization:|Developer ID|TeamIdentifier' >&2 || true
+            rm -f "$TMP_PKG"
+            exit 1
+          fi
+          echo "Karabiner package SHA-256 and Developer ID Installer signature verified."
+          mv "$TMP_PKG" "$PKG"
+          trap - EXIT
 
       - name: Build Skypro.app (with built-in test panel)
         env:

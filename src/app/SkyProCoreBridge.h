@@ -40,6 +40,7 @@ void sdCoreSetFrontmostPid(pid_t pid);
 void sdCoreSetMirrorEnabled(bool enabled);
 void sdCoreSetVHIDInputEnabled(bool enabled);
 void sdCoreForceLockAndClearMirrors(void);
+void sdCoreReleaseForceLock(void);
 void sdCoreProbeVHIDNow(void);
 void sdCoreRequestScreenRecordingPermission(void);
 void sdCoreRequestAccessibilityPermission(void);
