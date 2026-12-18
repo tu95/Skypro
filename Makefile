@@ -11,6 +11,7 @@ build:
 	./build.sh
 
 test: build
+	bash tests/test_bundle_driver.sh
 	$(CC) $(ARCH) -O2 -Wall -Wextra -Isrc/common -framework CoreGraphics \
 		-o $(TEST_BIN) tests/test_hid_protocols.c
 	./$(TEST_BIN) ./SkyproHIDBridge

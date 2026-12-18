@@ -96,21 +96,7 @@ cp scripts/install_vhid.sh "$APP/Contents/Resources/install_vhid.sh"
 cp scripts/uninstall_vhid.sh "$APP/Contents/Resources/uninstall_vhid.sh"
 chmod +x "$APP/Contents/Resources/install_vhid.sh" "$APP/Contents/Resources/uninstall_vhid.sh"
 
-PKG_NAME="Karabiner-DriverKit-VirtualHIDDevice-9.0.0.pkg"
-PKG_SRC=""
-if [[ -f "resources/$PKG_NAME" ]]; then
-  PKG_SRC="resources/$PKG_NAME"
-elif [[ -f "$PKG_NAME" ]]; then
-  PKG_SRC="$PKG_NAME"
-elif [[ "${SKIP_BUNDLE_PKG:-0}" != "1" ]]; then
-  echo "Downloading notarized $PKG_NAME for offline bundling..."
-  curl -fL --retry 3 "https://github.com/pqrs-org/Karabiner-DriverKit-VirtualHIDDevice/raw/main/dist/$PKG_NAME" -o "resources/$PKG_NAME"
-  PKG_SRC="resources/$PKG_NAME"
-fi
-if [[ -n "$PKG_SRC" && -f "$PKG_SRC" ]]; then
-  cp "$PKG_SRC" "$APP/Contents/Resources/$PKG_NAME"
-  echo "Bundled offline driver: $APP/Contents/Resources/$PKG_NAME"
-fi
+bash scripts/bundle_driver.sh "$APP/Contents/Resources"
 
 echo "[6/6] Signing..."
 # Open-source builds default to anonymous ad-hoc signing (-) so ZERO personal
