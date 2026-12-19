@@ -583,10 +583,13 @@ static void *eventTapThread(void *arg) {
                                               kCGHeadInsertEventTap,
                                               kCGEventTapOptionDefault,
                                               mask, tapCallback, (void *)2);
+        // An active annotated-session tap can block macOS volume and brightness
+        // controls even when it returns the original system-defined event.
+        const CGEventMask annotatedMask = mask & ~CGEventMaskBit(kCGEventSystemDefined);
         CFMachPortRef tAnn = CGEventTapCreate(kCGAnnotatedSessionEventTap,
                                               kCGTailAppendEventTap,
                                               kCGEventTapOptionDefault,
-                                              mask, tapCallback, (void *)3);
+                                              annotatedMask, tapCallback, (void *)3);
         if (tAnn || tSes || tHID) {
             CFRunLoopSourceRef sHID = NULL, sSes = NULL, sAnn = NULL;
             CFRunLoopRef rl = CFRunLoopGetCurrent();
