@@ -91,11 +91,26 @@ rm -rf "/Library/Application Support/SkyDriver" "/Library/Logs/SkyDriver"
 
 echo "=== [4/4] Removing Karabiner-DriverKit-VirtualHIDDevice files & receipt ==="
 KARABINER_UNINSTALL="/Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice/scripts/uninstall/remove_files.sh"
-if [[ -x "$KARABINER_UNINSTALL" ]]; then
-  "$KARABINER_UNINSTALL" || true
+cleanup_failed=0
+if [[ -x "$KARABINER_UNINSTALL" ]] && ! "$KARABINER_UNINSTALL"; then
+  echo "Karabiner file removal failed; continuing cleanup." >&2
+  cleanup_failed=1
 fi
 rm -rf "/Applications/.Karabiner-VirtualHIDDevice-Manager.app"
 rm -rf "/Library/Application Support/org.pqrs/Karabiner-DriverKit-VirtualHIDDevice"
-pkgutil --forget org.pqrs.Karabiner-DriverKit-VirtualHIDDevice 2>/dev/null || true
+
+# The vendor uninstaller may already have removed the receipt.
+receipt="org.pqrs.Karabiner-DriverKit-VirtualHIDDevice"
+if ! receipts="$(pkgutil --pkgs)"; then
+  echo "Could not check installed package receipts." >&2
+  cleanup_failed=1
+elif grep -Fxq "$receipt" <<< "$receipts" && ! pkgutil --forget "$receipt"; then
+  echo "Could not forget package receipt: $receipt" >&2
+  cleanup_failed=1
+fi
+
+if [[ "$cleanup_failed" -ne 0 ]]; then
+  exit 1
+fi
 
 echo "=== Kernel Virtual HID & all UUID runtime files completely uninstalled ==="
