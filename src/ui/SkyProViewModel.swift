@@ -768,8 +768,9 @@ final class SkyProViewModel: ObservableObject {
         p.standardError = errPipe
         do {
             try p.run()
-            p.waitUntilExit()
+            // Drain stderr while osascript can still write; a full pipe prevents it from exiting.
             let data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            p.waitUntilExit()
             let errStr = String(data: data, encoding: .utf8) ?? ""
             return (p.terminationStatus, errStr)
         } catch {
