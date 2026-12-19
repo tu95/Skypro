@@ -6,6 +6,7 @@
 //   3) SkyproHIDBridge randomized per-launch socket generation + endpoint discovery + clean shutdown
 
 #include "sd_hid_keymap.h"
+#include "sd_input_filter.h"
 #include "sd_vhid_proto.h"
 
 #include <assert.h>
@@ -394,11 +395,29 @@ static void test_randomized_bridge_socket(const char *bridgeBin) {
            sockPath1, sockPath2);
 }
 
+// ---------------- Test 4: Input Method Path Filter ----------------
+static void test_input_method_filter(void) {
+    // Positive IME bundle paths
+    assert(sdIsInputMethodPath("/Library/Input Methods/WeType.app/Contents/MacOS/WeType") == 1);
+    assert(sdIsInputMethodPath("/System/Library/Input Methods/SCIM.app/Contents/MacOS/SCIM") == 1);
+    assert(sdIsInputMethodPath("/Users/alice/Library/Input Methods/Squirrel.app/Contents/MacOS/Squirrel") == 1);
+
+    // Counterexamples: non-IME executables & spoofed subdirectories
+    assert(sdIsInputMethodPath(NULL) == 0);
+    assert(sdIsInputMethodPath("") == 0);
+    assert(sdIsInputMethodPath("/Library/Input MethodsEvil/WeType.app/Contents/MacOS/WeType") == 0);
+    assert(sdIsInputMethodPath("/Users/alice/evil/Library/Input Methods/Fake.app/Contents/MacOS/Fake") == 0);
+    assert(sdIsInputMethodPath("/Applications/Example Computer Use.app/Contents/MacOS/Helper") == 0);
+    assert(sdIsInputMethodPath("/Applications/ChatGPT.app/Contents/MacOS/ChatGPT") == 0);
+    printf("[PASS] Test 4: Input-method path filter\n");
+}
+
 int main(int argc, char **argv) {
     const char *bridgeBin = (argc > 1) ? argv[1] : "./SkyproHIDBridge";
     test_keymap();
     test_karabiner_bridge_loopback(bridgeBin);
     test_randomized_bridge_socket(bridgeBin);
+    test_input_method_filter();
     printf("ALL SKYPRO HID PROTOCOL & RANDOMIZED SOCKET TESTS PASSED!\n");
     return 0;
 }

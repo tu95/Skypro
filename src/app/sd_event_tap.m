@@ -7,11 +7,13 @@
 #import "sd_event_tap.h"
 #import "sd_hid_keymap.h"
 #import "sd_hid_relay.h"
+#import "sd_input_filter.h"
 #import "sd_mirror.h"
 #import "sd_state.h"
 #import "sd_vhid_client.h"
 
 #import <ApplicationServices/ApplicationServices.h>
+#include <libproc.h>
 #include <math.h>
 #include <pthread.h>
 #include <unistd.h>
@@ -23,6 +25,57 @@ static CFMachPortRef   gTapAnnotated    = NULL;
 static _Atomic int     gHasAnnotatedTap = 0;
 
 static int gLastUnicodeKeyCode = -1; // EventTap thread only
+
+// Cache sender PID -> input-method classification, keyed by (pid, start time) to handle PID reuse.
+// Only consulted on non-fast-path synthetic events (f41 > 0); physical hardware path never calls this.
+#define SD_IME_CACHE_CAP 16
+typedef struct {
+    pid_t    pid;
+    uint64_t startSec;
+    uint64_t startUsec;
+    int      isIME;
+} SDImeCacheEntry;
+
+static pthread_mutex_t gImeCacheLock = PTHREAD_MUTEX_INITIALIZER;
+static SDImeCacheEntry gImeCache[SD_IME_CACHE_CAP];
+static int             gImeCacheNext = 0;
+
+static int isInputMethodPid(pid_t pid) {
+    if (pid <= 0) return 0;
+
+    struct proc_bsdinfo bi;
+    int n = proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &bi, (int)sizeof(bi));
+    if (n != (int)sizeof(bi)) return 0;
+    uint64_t startSec  = (uint64_t)bi.pbi_start_tvsec;
+    uint64_t startUsec = (uint64_t)bi.pbi_start_tvusec;
+
+    pthread_mutex_lock(&gImeCacheLock);
+    for (int i = 0; i < SD_IME_CACHE_CAP; i++) {
+        if (gImeCache[i].pid == pid &&
+            gImeCache[i].startSec == startSec &&
+            gImeCache[i].startUsec == startUsec) {
+            int hit = gImeCache[i].isIME;
+            pthread_mutex_unlock(&gImeCacheLock);
+            return hit;
+        }
+    }
+    pthread_mutex_unlock(&gImeCacheLock);
+
+    char path[PROC_PIDPATHINFO_MAXSIZE];
+    path[0] = '\0';
+    int pathLen = proc_pidpath(pid, path, sizeof(path));
+    if (pathLen <= 0) return 0;
+    int isIME = sdIsInputMethodPath(path);
+
+    pthread_mutex_lock(&gImeCacheLock);
+    gImeCache[gImeCacheNext].pid       = pid;
+    gImeCache[gImeCacheNext].startSec  = startSec;
+    gImeCache[gImeCacheNext].startUsec = startUsec;
+    gImeCache[gImeCacheNext].isIME     = isIME;
+    gImeCacheNext = (gImeCacheNext + 1) % SD_IME_CACHE_CAP;
+    pthread_mutex_unlock(&gImeCacheLock);
+    return isIME;
+}
 
 static void syncTapEnableLocked(int mode) {
     BOOL shouldEnable = (atomic_load(&gPrerequisitesReady) != 0 && mode == SDInputModeKarabinerVHID);
@@ -458,7 +511,13 @@ static CGEventRef tapCallbackInner(CGEventTapProxy proxy, CGEventType type, CGEv
         return event;
     }
 
-    // f41 != 0: software synthetic event -> route strictly through Kernel Virtual HID
+    // f41 != 0: software synthetic event -> route through Kernel Virtual HID,
+    // except input-method processes (e.g., WeType) which must pass through untouched
+    // so IME modifier/replacement events do not get stuck in the virtual keyboard.
+    if (__builtin_expect(f41 > 0 && isInputMethodPid((pid_t)f41), 0)) {
+        *outCleanFastPath = 1;
+        return event;
+    }
     int isKbd = isKeyboardEventType(type);
     int backendReady = isKbd
         ? atomic_load_explicit(&gVHIDKbdReady, memory_order_relaxed)
