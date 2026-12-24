@@ -17,3 +17,9 @@ test_classifier
 *.pkg
 __pycache__/
 *.pyc
+windows/dist/
+windows/build-tests/
+!windows/src/Skypro.App/
+!windows/src/Skypro.App/**
+windows/**/bin/
+windows/**/obj/

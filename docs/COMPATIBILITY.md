@@ -29,3 +29,22 @@ Skypro 将所有跨 macOS 版本的底层差异集中收口在 [`src/common/sd_m
 1. 在 `src/common/sd_macos_compat.h/.m` 中新增明确命名的策略函数，并使用 `@available` / `sdMacOSIsAtLeast` 做版本门控；
 2. 将策略状态写入 `sdMacOSCompatSummary()` 以便用户复制日志一眼定位；
 3. 更新本表格并附上实测的完整 macOS 版本号（`sw_vers`）。
+
+---
+
+## Windows 兼容矩阵
+
+Windows 版本的版本检测与兼容策略统一收口在 [`windows/src/Skypro.Core/Common/WinCompat.cs`](../windows/src/Skypro.Core/Common/WinCompat.cs)（通过 `RtlGetVersion` 读取真实内核版本号，避免应用清单伪造），启动日志会输出策略摘要（例如 `Windows 11 10.0.26300 (wdaExclude=0x11, crossProcWdaBlocked=1, noHook=1)`）。
+
+| Windows 版本 | 支持状态 | `WDA_EXCLUDEFROMCAPTURE` (`0x11`) | 跨进程抓帧边界 | 驱动后端 | 说明 |
+|---|---|---|---|---|---|
+| **Windows 10 1909 及更早 (`< 19041`)** | ❌ 不支持 | 不支持（仅 `WDA_MONITOR`） | — | — | 缺少 `WDA_EXCLUDEFROMCAPTURE` API |
+| **Windows 10 2004+ (`>= 19041`)** | ✅ 支持 | 支持 | 内核 `win32kfull` / DWM 阻止跨进程抓取 | Interception (WHQL 签名) / Native VHF 脚手架 | 免测试签名、保持 Secure Boot 开启 |
+| **Windows 11 (`>= 22000`，已实测 `26300`)** | ✅ 支持 | 支持 | 内核 `win32kfull` / DWM 阻止跨进程抓取 | Interception (WHQL 签名) / Native VHF 脚手架 | 零 DLL 注入；仅同进程 `PrintWindow(0)` 可读取像素 |
+
+### Windows 内核对跨进程 `WDA_EXCLUDEFROMCAPTURE` 的限制说明
+
+在 Windows 11 (`10.0.26300.0`) 实测验证：
+- 跨进程 `GetWindowDisplayAffinity` 可正常发现标记了 `WDA_EXCLUDEFROMCAPTURE (0x11)` 的目标窗口；
+- 跨进程 `PrintWindow(0/1/2/3)`、`WM_PRINT`、`BitBlt(GetWindowDC)`、`DwmRegisterThumbnail` 均会被内核/DWM 清零或屏蔽（仅同进程 `PrintWindow(0)` 可读回像素）。
+- Skypro 严格遵守 **「全程无 Hook、零进程注入」** 红线，**绝不**通过 DLL 注入修改目标进程窗口属性。镜像模块已通过可插拔 `ICaptureSource` 接口实现完整发现、穿透渲染、拖拽瞬隐与透明状态上报。

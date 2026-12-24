@@ -50,3 +50,26 @@ echo '{"cmd":"mirror","enabled":true}' | nc -U "$SOCK"
 # Inspect on-screen windows & sharing states
 echo '{"cmd":"inspect_windows"}' | nc -U "$SOCK"
 ```
+
+---
+
+## Windows Named Pipe Endpoint
+
+On Windows, Skypro uses a UUID-isolated local Named Pipe (`\\.\pipe\skypro-<uuid>`) secured by a kernel SDDL DACL (`D:(A;;FA;;;SY)(A;;FA;;;<UserSid>)` — `LocalSystem` and current user SID only) with remote clients rejected (`PIPE_REJECT_REMOTE_CLIENTS`).
+
+Discover the live pipe path from user-scoped registry (`HKCU\Software\Skypro\ControlPipePath`), or override via `SKYPRO_CONTROL_PIPE`:
+
+```powershell
+$pipe = (Get-ItemProperty -Path "HKCU:\Software\Skypro").ControlPipePath
+$name = $pipe -replace '^\\\\\.\\pipe\\', ''
+$client = New-Object System.IO.Pipes.NamedPipeClientStream(".", $name, [System.IO.Pipes.PipeDirection]::InOut)
+$client.Connect(1000)
+$writer = New-Object System.IO.StreamWriter($client)
+$writer.AutoFlush = $true
+$reader = New-Object System.IO.StreamReader($client)
+$writer.WriteLine('{"cmd":"status"}')
+$reader.ReadLine()
+$client.Dispose()
+```
+
+All commands (`status`, `mode`, `mirror`, `vhid_status`, `inspect_windows`, `screenshot`, `synth_click`) share the same single-line JSON contract as macOS. Screenshot paths are strictly validated under `%TEMP%` with traversal (`..`) and reparse-point rejection.

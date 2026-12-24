@@ -126,5 +126,22 @@ Skypro 的内核虚拟 HID 能力内置并基于 **[Karabiner-DriverKit-VirtualH
 
 ## 文档与协议
 
-- [macOS 版本兼容矩阵](docs/COMPATIBILITY.md) · [贡献指南与红线](CONTRIBUTING.md) · [内核虚拟 HID 详解](docs/KERNEL_VHID.md) · [随机控制 Socket 接口](docs/CONTROL_API.md)
+- **macOS (`src/`)** & **Windows (`windows/`)** 双端适配 — 详见下方 Windows 构建与测试说明。
+- [macOS & Windows 兼容矩阵](docs/COMPATIBILITY.md) · [贡献指南与红线](CONTRIBUTING.md) · [内核虚拟 HID 详解](docs/KERNEL_VHID.md) · [随机控制 Socket / 管道接口](docs/CONTROL_API.md)
 - 100% 本地运行，零数据上传。基于 [MIT](LICENSE) 协议开源。
+
+---
+
+## Windows 适配（实验性 PR）
+
+位于 [`windows/`](windows/) 目录，完全独立于 macOS 工程（零改动 `src/`、`tester/`、`Makefile`）：
+
+- **双后端内核虚拟 HID (`IVhidBackend`)**：默认对接微软签名的 **Interception** 过滤驱动（免测试签名、免关 Secure Boot），并预留自研 Microsoft **VHF (`vhf.sys`)** KMDF 驱动脚手架（`windows/driver/`）。
+- **UUID 隔离命名管道与 SDDL 鉴权**：控制管道 `\\.\pipe\skypro-<uuid>` 与 Bridge 管道 `\\.\pipe\skypro-vhid-<uuid>` 均采用内核级 `SY` + 当前用户 SID ACL，并拒绝远程客户端。
+- **防截屏窗口镜像与边界透明**：使用 `GetWindowDisplayAffinity` 发现 `WDA_EXCLUDEFROMCAPTURE` 窗口并通过 `ICaptureSource` 渲染底层穿透镜像；**严格遵守零注入红线**，如实标注 Windows DWM 阻止跨进程抓取 `WDA_EXCLUDEFROMCAPTURE` 像素的系统限制。
+- **内置测试面板 (`SkyproTester.exe`)**：与主进程强绑定，实时关联 `LLMHF_INJECTED` / `LLKHF_INJECTED`、`RAWINPUTHEADER.hDevice` 与 `dwExtraInfo`。
+- **一键构建与测试**（兼容 `.NET 8` SDK 与系统自带 `.NET Framework 4.8` `csc.exe`）：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows/build.ps1 -Configuration Release -Test
+```

@@ -32,4 +32,4 @@
 - **驱动包供应链校验**：离线驱动 `.pkg` 必须同时通过固定 **SHA-256 哈希**与 Apple 公证 **Developer ID Installer Team ID** 校验，严禁信任裸 URL 或残缺缓存。
 - **匿名开源签名**：默认构建与 Release 保持匿名 ad-hoc 签名（`CODESIGN_ID=-`），不嵌入个人证书或 Team ID。
 - **零第三方应用名**：源码、测试、文档与提交信息中不得出现任何特定第三方商业软件名称。
-- **必过检查**：提 PR 前在本地跑通 `SKIP_BUNDLE_PKG=1 make test`（并确保无新增编译警告）。
+- **必过检查**：提 PR 前在本地跑通 `SKIP_BUNDLE_PKG=1 make test`（并确保无新增编译警告）；若改动 `windows/`，需同时跑通 `powershell -ExecutionPolicy Bypass -File windows/build.ps1 -Configuration Release -Test`（零警告零错误，命名管道 SDDL 属主独占、驱动安装包强制校验 SHA-256、卸载按清单保留用户原有 Interception）。

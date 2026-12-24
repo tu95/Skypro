@@ -52,3 +52,20 @@ This cleanly deactivates the DriverKit system extension, reads the install-time 
 - **Instant Human Takeover**: Any real physical mouse click or pressing physical `Esc` immediately resets virtual HID buttons and keys.
 - **Anti-Stick Watchdog**: Automatically releases held virtual mouse buttons after 1.5s idle and held virtual keys/modifiers after 3.0s idle.
 - **Unicode / IME & `NX_SYSDEFINED`**: Pure multi-byte Unicode strings (Chinese/Emoji) and `CGEventType 14` events that cannot be expressed as a single USB HID usage code pass through cleanly without breaking IME input.
+
+---
+
+## Windows Dual-Backend Kernel Virtual HID
+
+Windows mirrors the exact same architectural layering in [`windows/src/Skypro.Core/Vhid/`](../windows/src/Skypro.Core/Vhid/) without requiring `testsigning` or disabling Secure Boot:
+
+1. **Intercept & Relay (`InputRelayEngine.cs`)**: Dedicated high-priority thread installing **both** `WH_MOUSE_LL` and `WH_KEYBOARD_LL` (atomic rollback if either fails). Physical events take the immediate `CallNextHookEx` fast path; system media/volume/brightness keys and `VK_PACKET` Unicode IME events always pass through untouched.
+2. **UUID-Isolated Local Bridge (`SkyproHIDBridge.exe` / `VhidBridgeServer.cs`)**: Listens on `\\.\pipe\skypro-vhid-<uuid>` with a kernel SDDL DACL (`LocalSystem` + current user SID only) and `PIPE_REJECT_REMOTE_CLIENTS`. Uses the exact wire ABI from `sd_vhid_proto.h` (`VhidBridgeRequest` = 76 bytes, `VhidBridgeReply` = 32 bytes).
+3. **Dual Kernel Backends (`IVhidBackend`)**:
+   - **Default (Signed)**: **Interception** kernel filter driver (`keyboard.sys` / `mouse.sys`) loaded dynamically from `interception.dll` — runs on Secure Boot systems with zero test signing.
+   - **Future Native Roadmap**: Microsoft **Virtual HID Framework (`vhf.sys`)** KMDF reference driver scaffold in [`windows/driver/`](../windows/driver/) (`\\.\SkyproVhid`), auto-preferred by `VhidBridgeServer.CreateDefaultBackend` once EV/WHQL-signed and installed.
+4. **Triple Anti-Stick & No-False-Kills Safety**:
+   - Any real physical mouse click or `Esc` triggers instant reset of held virtual buttons/keys.
+   - Idle watchdog auto-releases held mouse buttons after **1.5s** and held keys/modifiers after **3.0s**.
+   - Unready/offline driver never swallows events; `ForceLockStateMachine` keeps protection locked until a fresh probe confirms readiness.
+   - Manifest-aware [`install_vhid.ps1`](../windows/scripts/install_vhid.ps1) / [`uninstall_vhid.ps1`](../windows/scripts/uninstall_vhid.ps1) enforce SHA-256 verification and never remove a user's pre-existing standalone Interception installation.
