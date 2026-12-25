@@ -137,5 +137,21 @@ Skypro's Kernel Virtual HID pipeline bundles and builds upon **[Karabiner-Driver
 
 ## Docs & License
 
-- [macOS Compatibility Matrix](docs/COMPATIBILITY.md) · [Contributing & Design Rules](CONTRIBUTING.md) · [Kernel Virtual HID Guide](docs/KERNEL_VHID.md) · [Control Socket RPC](docs/CONTROL_API.md)
+- [macOS & Windows Compatibility Matrix](docs/COMPATIBILITY.md) · [Contributing & Design Rules](CONTRIBUTING.md) · [Kernel Virtual HID Guide](docs/KERNEL_VHID.md) · [Control Socket / Named Pipe RPC](docs/CONTROL_API.md)
 - 100% local execution, zero telemetry. Licensed under [MIT](LICENSE).
+
+---
+
+## Windows Port (`windows/`)
+
+Self-contained under [`windows/`](windows/) with zero changes to existing macOS sources (`src/`, `tester/`, `Makefile`):
+
+- **Dual-Backend Kernel Virtual HID (`IVhidBackend`)**: Defaults to signed **Interception** (Secure Boot stays ON, no `testsigning`), with a reference Microsoft **VHF (`vhf.sys`)** KMDF driver scaffold under `windows/driver/`.
+- **UUID-Isolated Named Pipes + SDDL DACLs**: Both control (`\\.\pipe\skypro-<uuid>`) and bridge (`\\.\pipe\skypro-vhid-<uuid>`) pipes restrict access to `LocalSystem` and the current user SID with `PIPE_REJECT_REMOTE_CLIENTS`.
+- **Zero-Injection Window Mirroring**: Discovers `WDA_EXCLUDEFROMCAPTURE` windows via `GetWindowDisplayAffinity` with a pluggable `ICaptureSource`. Strictly respects the zero-injection rule and documents the Windows DWM cross-process kernel capture block transparently.
+- **Built-In Lifecycle-Bound Tester (`SkyproTester.exe`)**: Correlates `LLMHF_INJECTED` / `LLKHF_INJECTED`, `RAWINPUTHEADER.hDevice`, and `dwExtraInfo` in real time.
+- **Build & Test** (supports both `.NET 8` SDK and built-in `.NET Framework 4.8` `csc.exe`):
+
+```powershell
+powershell -ExecutionPolicy Bypass -File windows/build.ps1 -Configuration Release -Test
+```

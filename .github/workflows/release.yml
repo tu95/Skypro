@@ -70,8 +70,56 @@ jobs:
           name: Skypro-macOS-arm64
           path: ${{ steps.package.outputs.asset_main }}
 
+  build-windows:
+    runs-on: windows-latest
+    outputs:
+      ver: ${{ steps.package.outputs.ver }}
+      asset_win: ${{ steps.package.outputs.asset_win }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag || github.ref }}
+          persist-credentials: false
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build and test Skypro for Windows
+        shell: pwsh
+        run: ./windows/build.ps1 -Configuration Release -Test
+
+      - name: Package Windows artifact
+        id: package
+        shell: pwsh
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          if ($env:INPUT_TAG) {
+            $ver = $env:INPUT_TAG
+          } elseif ($env:GITHUB_REF_TYPE -eq "tag") {
+            $ver = $env:GITHUB_REF_NAME
+          } else {
+            $ver = "dev-" + $env:GITHUB_SHA.Substring(0, 7)
+          }
+          if ($ver -notmatch '^(v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?|dev-[0-9a-f]{7})$') {
+            throw "Invalid release version/tag format: $ver"
+          }
+          $asset = "Skypro-$ver-Windows-x64.zip"
+          Compress-Archive -Path "windows\dist\*" -DestinationPath $asset -Force
+          "ver=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "asset_win=$asset" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Skypro-Windows-x64
+          path: ${{ steps.package.outputs.asset_win }}
+
   release:
-    needs: build
+    needs: [build, build-windows]
     if: github.ref_type == 'tag' || inputs.tag != ''
     runs-on: ubuntu-latest
     permissions:
@@ -82,11 +130,17 @@ jobs:
         with:
           name: Skypro-macOS-arm64
 
-      - name: Publish release asset
+      - name: Download Windows artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: Skypro-Windows-x64
+
+      - name: Publish release assets
         env:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ needs.build.outputs.ver }}
           ASSET_MAIN: ${{ needs.build.outputs.asset_main }}
+          ASSET_WIN: ${{ needs.build-windows.outputs.asset_win }}
         run: |
           set -euo pipefail
           if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$ ]]; then
@@ -100,6 +154,9 @@ jobs:
           if ! gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
             gh release create "$TAG" --repo "$GITHUB_REPOSITORY" \
               --title "Skypro ${TAG}" \
-              --notes "Skypro ${TAG} — Apple Silicon macOS build (all-in-one with built-in test panel)"
+              --notes "Skypro ${TAG} — macOS (arm64) & Windows (x64) builds (all-in-one with built-in test panel)"
           fi
           gh release upload "$TAG" "$ASSET_MAIN" --repo "$GITHUB_REPOSITORY" --clobber
+          if [[ -f "$ASSET_WIN" ]]; then
+            gh release upload "$TAG" "$ASSET_WIN" --repo "$GITHUB_REPOSITORY" --clobber
+          fi

@@ -18,3 +18,19 @@ jobs:
           SKIP_BUNDLE_PKG: '1'
           CODESIGN_ID: '-'
         run: make test
+
+  windows-test:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Build Skypro for Windows and run unit + named-pipe tests
+        shell: pwsh
+        run: ./windows/build.ps1 -Configuration Release -Test
